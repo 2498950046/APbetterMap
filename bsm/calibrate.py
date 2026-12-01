@@ -1,0 +1,130 @@
+"""从游戏客户区左上角识别小地图圆环。"""
+import cv2
+import numpy as np
+
+from .locator import CENTER, FRAME_SIZE, RADIUS, minimap_visible
+
+
+def search_size(width, height):
+    return min(int(.45 * width), height), height // 2
+
+
+def roi_bounds(cx, cy, radius):
+    scale = radius / RADIUS
+    x, y = CENTER
+    width, height = FRAME_SIZE
+    return tuple(map(round, (cx - x * scale, cy - y * scale,
+                             cx + (width - x) * scale, cy + (height - y) * scale)))
+
+
+def clipped_roi(bounds, width, height):
+    x1, y1, x2, y2 = bounds
+    left, top, right, bottom = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+    return (left, top, right, bottom), (top-y1, y2-bottom, left-x1, x2-right)
+
+
+def pad_roi(frame, padding):
+    return cv2.copyMakeBorder(frame, *padding, cv2.BORDER_CONSTANT) if any(padding) else frame
+
+
+def crop_roi(frame, bounds):
+    (left, top, right, bottom), padding = clipped_roi(bounds, *frame.shape[1::-1])
+    return pad_roi(frame[top:bottom, left:right], padding)
+
+
+_ANGLES = np.arange(160, dtype=np.float32) * (2*np.pi/160)
+_COS, _SIN = np.cos(_ANGLES), np.sin(_ANGLES)
+_CIRCLE_FIT = np.column_stack((_COS, _SIN, np.ones_like(_COS)))
+# 参考截图中亮脊相对于定位器圆心的偏移，以及实测亮脊半径。
+_REFERENCE_RIDGE_Y = -1
+_REFERENCE_RIDGE_RADIUS = 122.5
+
+
+def _ridge(gray, circles):
+    x, y, r = np.asarray(circles, dtype=np.float32).T[:, :, None]
+    samples = []
+    for offset in (-4, -1, 0, 3):
+        ring = r * (1 + offset/RADIUS)
+        samples.append(cv2.remap(gray, x + ring*_COS, y + ring*_SIN, cv2.INTER_LINEAR))
+    inside, inner, outer, outside = samples
+    ridge = np.maximum(inner, outer) - .5*(inside + outside)
+    coverage = (ridge.reshape(-1, 4, 40) > 3).mean(axis=2)
+    # Cap bright details so a few strong arcs cannot dominate a continuous ring.
+    score = np.clip(ridge, -8, 18).mean(axis=1)
+    return score, (coverage >= .35).sum(axis=1)
+
+
+def _register(gray, cx, cy, radius):
+    scale = radius / RADIUS
+    offsets = np.arange(-40, 41, dtype=np.float32)[:, None] * (.125 * scale)
+    radii = radius + offsets
+    profile = cv2.remap(gray, cx + radii*_COS, cy + radii*_SIN, cv2.INTER_LINEAR)
+    ridge = profile[8:-8] - .5*(profile[:-16] + profile[16:])
+    peaks = ridge.argmax(axis=0)
+    valid = ridge.max(axis=0) > 4
+    if valid.sum() < 80:
+        return None
+    basis = _CIRCLE_FIT[valid]
+    radial_peaks = offsets[8:-8, 0][peaks[valid]]
+    correction = np.linalg.lstsq(basis, radial_peaks, rcond=None)[0]
+    if np.count_nonzero(np.abs(radial_peaks - basis @ correction) <= 1.5*scale) < 80:
+        return None
+    dx, dy, dr = correction
+    scale = float(radius + dr) / _REFERENCE_RIDGE_RADIUS
+    return float(cx + dx), float(cy + dy - _REFERENCE_RIDGE_Y * scale), RADIUS * scale
+
+
+def plausible(cx, cy, radius, height):
+    """小地图贴在左上角：外接框离左/上边都不远（实测 1440p 约 70/42 像素）。
+    挡住窗口化切换中途、游戏世界里圆形物体等误检（实测曾误检到 (650,416)）。"""
+    return (.035*height <= radius <= .16*height
+            and cx - radius <= .2*height and cy - radius <= .2*height)
+
+
+def detect_minimap(client_bgr, client_size=None):
+    """接受完整客户区或从 (0, 0) 截取的左上角；返回客户区坐标。"""
+    width, height = client_size or client_bgr.shape[1::-1]
+    sw, sh = search_size(width, height)
+    area = client_bgr[:sh, :sw]
+    if min(area.shape[:2]) < 20:
+        return None
+    scale = min(1., 680 / height)
+    small = cv2.resize(area, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else area
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (3, 3), .7)
+    # 限制密集纹理产生的霍夫投票数，避免过场画面拖慢工作线程。
+    for threshold in (90, 145, 230, 365, 580, 920):
+        if cv2.countNonZero(cv2.Canny(blurred, threshold/2, threshold)) <= 8500:
+            break
+    else:
+        return None
+    circles = cv2.HoughCircles(blurred, cv2.HOUGH_GRADIENT,
+                               dp=1, minDist=12, param1=threshold, param2=26,
+                               minRadius=max(1, int(.035*height*scale)),
+                               maxRadius=round(.16*height*scale))
+    if circles is None:
+        return None
+    candidates = circles[0][:48].copy()
+    candidates[:, 2] += 1  # 霍夫投票来自圆环的边缘。
+    score, _ = _ridge(gray.astype(np.float32), candidates)
+    gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    selected = np.unique(np.r_[np.arange(min(4, len(candidates))), np.argsort(score)[-3:]])
+    seeds = candidates[selected] / scale
+    seeds[:, :2] += .5/scale - .5
+    for step in (1.5/scale, .5/scale):
+        offsets = np.array([(x, y, r) for x in range(-2, 3) for y in range(-2, 3)
+                            for r in range(-2, 3)], dtype=np.float32) * step
+        nearby = (seeds[:, None] + offsets).reshape(-1, 3)
+        scores, quadrants = _ridge(gray, nearby)
+        indices = scores.reshape(len(seeds), -1).argmax(axis=1) + np.arange(len(seeds))*len(offsets)
+        seeds = nearby[indices]
+    for index in indices[np.argsort(scores[indices])[::-1]]:
+        cx, cy, radius = map(float, nearby[index])
+        if not (plausible(cx, cy, radius, height) and radius <= cx < sw-radius
+                and radius <= cy < sh-radius and quadrants[index] >= 3 and scores[index] >= 6):
+            continue
+        registered = _register(gray, cx, cy, radius)
+        if (registered and plausible(*registered, height)
+                and minimap_visible(crop_roi(area, roi_bounds(*registered)))):
+            return *registered, float(scores[index])
+    return None

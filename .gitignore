@@ -1,0 +1,15 @@
+# 第三方素材（不随仓库分发，用 tools/fetch_*.py 自行下载）
+maps/tiles/
+maps/poi/
+maps/cache/
+# 本地截图样本、AI 协作记录
+samples/
+ai/
+# 个人数据、设置、日志
+data/
+config.json
+config.*.tmp
+logs/
+# Python
+__pycache__/
+*.pyc

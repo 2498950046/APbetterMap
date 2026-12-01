@@ -1,0 +1,331 @@
+"""Shared dark controls and sidebar row layout."""
+from dataclasses import dataclass
+import tkinter as tk
+from tkinter import font, ttk
+
+from .poi import CATEGORIES, FALLBACK
+from .theme import ACCENT, BORDER, FIELD, MUTED, PANEL, TEXT
+
+HOVER = "#243246"
+SELECTED = "#2F4560"
+SEGMENT_ON = "#3A3226"
+ACCENT_TEXT = "#F5D08A"
+ON = "#367F70"
+OFF = "#48566A"
+ROW_HEIGHT = 32
+FONT = ("Microsoft YaHei UI", 9)
+GROUPS = (
+    ("传送", "#80B9F1", "teleport-star teleport-simple", "飞空艇"),
+    ("收集", "#EBC57A", "chest astraxiom wumi viewpoint reading",
+     "伐木场 采石场 采矿场 采集小屋 采集建筑 采集物"),
+    ("玩法", "#C1A7F8", "", ""),
+    ("生物", "#F0A0C8", "egg kibo", "投食点 奇波刷新位置"),
+    ("首领", "#F39B91", "boss", ""),
+    ("任务", "#D5BB9C", "sidequest task-point", ""),
+    ("我的", "#8DD6C8", "", "自定义标记"),
+)
+
+
+@dataclass(frozen=True)
+class Row:
+    label: str
+    category: str = ""
+    suffix: str = ""
+    toggle: bool | None = None
+    color: str = TEXT
+    done: bool = False
+
+
+def layer_groups(categories, totals, completed, is_enabled):
+    grouped = {name: [] for name, *_ in GROUPS}
+    by_icon = {icon: name for name, _, icons, _ in GROUPS for icon in icons.split()}
+    by_label = {label: name for name, _, _, labels in GROUPS for label in labels.split()}
+    for category in sorted(categories):
+        icon = CATEGORIES.get(category, FALLBACK)[0]
+        group = by_label.get(category, by_icon.get(icon, "玩法"))
+        grouped[group].append(Row(category, category, f"{completed[category]}/{totals[category]}",
+                                  is_enabled(category)))
+    return [(Row(name, toggle=all(row.toggle for row in grouped[name]), color=color), grouped[name])
+            for name, color, *_ in GROUPS if grouped[name]]
+
+
+def rounded(canvas, x1, y1, x2, y2, radius, **options):
+    return canvas.create_polygon(*rounded_coords(x1, y1, x2, y2, radius),
+                                 smooth=True, splinesteps=16, **options)
+
+
+def rounded_coords(x1, y1, x2, y2, r):
+    return (x1+r, y1, x2-r, y1, x2, y1, x2, y1+r, x2, y2-r, x2, y2,
+            x2-r, y2, x1+r, y2, x1, y2, x1, y2-r, x1, y1+r, x1, y1)
+
+
+class Pill(tk.Canvas):
+    def __init__(self, parent, command, text="", compact=False, kind="normal", background=PANEL):
+        super().__init__(parent, background=background, highlightthickness=0, height=30,
+                         cursor="hand2", takefocus=True)
+        self.command = command
+        self.kind = kind
+        self.font = font.Font(self, font=FONT)
+        self.label, self.on, self.hover = text, False, False
+        self.compact = compact
+        self.bind("<Configure>", lambda _: self.paint())
+        self.bind("<Enter>", lambda _: self.highlight(True))
+        self.bind("<Leave>", lambda _: self.highlight(False))
+        self.bind("<FocusIn>", lambda _: self.paint())
+        self.bind("<FocusOut>", lambda _: self.paint())
+        for event in ("<Button-1>", "<space>", "<Return>"):
+            self.bind(event, lambda _: self.command())
+        self.update_label(text)
+
+    def update_label(self, text, on=False):
+        self.label, self.on = text, on
+        self.configure(width=max(28, self.font.measure(text)+(14 if self.compact else 22)))
+        self.paint()
+
+    def highlight(self, hovered):
+        self.hover = hovered
+        self.paint()
+
+    def paint(self):
+        width = self.winfo_width()
+        if width <= 1:
+            return
+        self.delete("all")
+        if self.on:
+            fill, color = ("#346E62" if self.hover else "#28574F"), TEXT
+        elif self.kind == "primary":
+            fill, color = ("#F5D08A" if self.hover else ACCENT), "#1B1408"
+        elif self.kind == "danger":
+            fill, color = ("#5A2A2E" if self.hover else "#43242A"), "#F4B4AE"
+        else:
+            fill, color = (HOVER if self.hover else FIELD), TEXT
+        rounded(self, 1, 1, width-1, 29, 10, fill=fill,
+                outline=MUTED if self.focus_get() == self else (BORDER if self.kind == "normal" and not self.on else ""))
+        self.create_text(width/2, 15, text=self.label, fill=color, font=self.font)
+
+
+class DarkList(ttk.Frame):
+    def __init__(self, parent, on_click, image_for):
+        super().__init__(parent)
+        self.pack(fill="both", expand=True)
+        self.rows = ()
+        self.points = []
+        self.selected = self.hover = None
+        self.offset = 0
+        self.on_click, self.image_for = on_click, image_for
+        self.canvas = tk.Canvas(self, bg=FIELD, highlightthickness=0, takefocus=True)
+        self.bar = ttk.Scrollbar(self, style="Dark.Vertical.TScrollbar", command=self.scroll)
+        self.bar.pack(side="right", fill="y")
+        c = self.canvas
+        c.pack(side="left", fill="both", expand=True)
+        c.bind("<Configure>", lambda _: self.paint())
+        c.bind("<MouseWheel>", lambda e: self.scroll("scroll", -int(e.delta/120)*3, "units"))
+        c.bind("<Motion>", self.motion)
+        c.bind("<Leave>", lambda _: self.set_hover(None))
+        c.bind("<Button-1>", self.click)
+        c.bind("<Up>", lambda _: self.step(-1))
+        c.bind("<Down>", lambda _: self.step(1))
+        c.bind("<Return>", lambda _: self.activate())
+        c.bind("<space>", lambda _: self.activate())
+        self.font = font.Font(c, font=FONT)
+
+    def set_rows(self, rows, selected=None):
+        rows = tuple(rows)
+        if rows != self.rows or selected != self.selected:
+            self.rows, self.selected = rows, selected
+            self.paint()
+
+    def scroll(self, action, value, units="units"):
+        if action == "moveto":
+            self.offset = round(float(value)*len(self.rows)*ROW_HEIGHT)
+        else:
+            self.offset += int(value)*(ROW_HEIGHT if units == "units" else self.canvas.winfo_height())
+        self.paint()
+        return "break"
+
+    def motion(self, event):
+        row = (event.y+self.offset)//ROW_HEIGHT
+        self.set_hover(row if row < len(self.rows) else None)
+
+    def set_hover(self, row):
+        if row != self.hover:
+            self.hover = row
+            self.paint()
+
+    def click(self, event):
+        self.canvas.focus_set()
+        row = (event.y+self.offset)//ROW_HEIGHT
+        if row < len(self.rows):
+            self.selected = row
+            self.paint()
+            self.activate()
+
+    def step(self, delta):
+        if self.rows:
+            current = self.selected if self.selected is not None else (-1 if delta > 0 else len(self.rows))
+            self.selected = min(len(self.rows)-1, max(0, current+delta))
+            top = self.selected*ROW_HEIGHT
+            self.offset = min(top, max(self.offset, top+ROW_HEIGHT-self.canvas.winfo_height()))
+            self.paint()
+        return "break"
+
+    def activate(self):
+        if self.selected is not None and self.selected < len(self.rows):
+            self.on_click(self.selected)
+        return "break"
+
+    def paint(self):
+        c = self.canvas
+        width, height = c.winfo_width(), c.winfo_height()
+        total = len(self.rows)*ROW_HEIGHT
+        self.offset = min(max(self.offset, 0), max(0, total-height))
+        self.bar.set(self.offset/max(1, total), min(1, (self.offset+height)/max(1, total)))
+        c.delete("all")
+        for i in range(self.offset//ROW_HEIGHT, min(len(self.rows), (self.offset+height)//ROW_HEIGHT+1)):
+            row = self.rows[i]
+            y = i*ROW_HEIGHT-self.offset
+            if i in (self.hover, self.selected):
+                rounded(c, 3, y+1, width-3, y+31, 7, fill=SELECTED if i == self.selected else HOVER)
+            left, right = 10, width-9
+            if row.toggle is not None:
+                rounded(c, right-26, y+9, right, y+23, 7, fill=ON if row.toggle else OFF)
+                knob = right-7 if row.toggle else right-19
+                c.create_oval(knob-4, y+12, knob+4, y+20, fill=TEXT, outline="")
+                right -= 34
+            if row.suffix:
+                c.create_text(right, y+16, text=row.suffix, fill=MUTED, font=self.font, anchor="e")
+                right -= self.font.measure(row.suffix)+8
+            if row.category:
+                c.create_image(17, y+16, image=self.image_for(row.category, row.done))
+                left = 33
+            label = row.label
+            if self.font.measure(label) > right-left:
+                while label and self.font.measure(label+"…") > right-left:
+                    label = label[:-1]
+                label += "…"
+            c.create_text(left, y+16, text=label, fill=row.color, font=self.font, anchor="w")
+
+
+class Segmented(tk.Canvas):
+    """深色分段选择器：区域切换、侧栏页签共用。"""
+
+    def __init__(self, parent, options, command, value=None, height=30, background=PANEL):
+        super().__init__(parent, background=background, highlightthickness=0, height=height,
+                         cursor="hand2")
+        self.options = list(options)
+        self.command = command
+        self.value = value if value is not None else self.options[0][0]
+        self.hover = None
+        self.h = height
+        self.font = font.Font(self, font=FONT)
+        self.bold = font.Font(self, font=(FONT[0], FONT[1], "bold"))
+        widths = [self.bold.measure(label) + 26 for _, label in self.options]
+        self.natural = sum(widths) + 6
+        self.configure(width=self.natural)
+        self.bind("<Configure>", lambda _: self.paint())
+        self.bind("<Motion>", self.motion)
+        self.bind("<Leave>", lambda _: self.set_hover(None))
+        self.bind("<Button-1>", self.click)
+
+    def slots(self):
+        width = max(self.winfo_width(), self.natural)
+        weights = [self.bold.measure(label) + 26 for _, label in self.options]
+        scale = (width - 6) / sum(weights)
+        x, result = 3, []
+        for weight in weights:
+            result.append((x, x + weight * scale))
+            x += weight * scale
+        return result
+
+    def index_at(self, x):
+        return next((i for i, (a, b) in enumerate(self.slots()) if a <= x < b), None)
+
+    def motion(self, event):
+        self.set_hover(self.index_at(event.x))
+
+    def set_hover(self, index):
+        if index != self.hover:
+            self.hover = index
+            self.paint()
+
+    def click(self, event):
+        index = self.index_at(event.x)
+        if index is not None:
+            self.set(self.options[index][0])
+            self.command(self.value)
+
+    def set(self, value):
+        self.value = value
+        self.paint()
+
+    def paint(self):
+        width = self.winfo_width()
+        if width <= 1:
+            return
+        self.delete("all")
+        rounded(self, 0, 0, width, self.h, 11, fill=FIELD)
+        for i, ((key, label), (a, b)) in enumerate(zip(self.options, self.slots())):
+            active = key == self.value
+            if active:
+                rounded(self, a, 3, b, self.h - 3, 9, fill=SEGMENT_ON)
+            elif i == self.hover:
+                rounded(self, a, 3, b, self.h - 3, 9, fill=HOVER)
+            self.create_text((a + b) / 2, self.h / 2, text=label, font=self.bold if active else self.font,
+                             fill=ACCENT_TEXT if active else MUTED)
+
+
+class StatusChip(tk.Canvas):
+    """顶栏右侧的定位状态：彩色圆点 + 状态文字。"""
+
+    COLORS = {"ok": "#65D5A1", "wait": "#EBC57A", "off": "#7B8799"}
+
+    def __init__(self, parent):
+        super().__init__(parent, background=PANEL, highlightthickness=0, height=30, width=120)
+        self.font = font.Font(self, font=FONT)
+        self.text, self.level = "等待地图", "off"
+        self.bind("<Configure>", lambda _: self.paint())
+
+    def update_state(self, text, level):
+        if (text, level) != (self.text, self.level):
+            self.text, self.level = text, level
+            self.configure(width=self.font.measure(text) + 40)
+            self.paint()
+
+    def paint(self):
+        width = self.winfo_width()
+        if width <= 1:
+            return
+        self.delete("all")
+        color = self.COLORS[self.level]
+        rounded(self, 1, 1, width - 1, 29, 11, fill=FIELD, outline=BORDER)
+        if self.level == "ok":
+            self.create_oval(10, 9, 22, 21, fill="", outline="#2C5E4C", width=3)
+        self.create_oval(12, 11, 20, 19, fill=color, outline="")
+        self.create_text(28, 15, text=self.text, fill=TEXT, font=self.font, anchor="w")
+
+
+class SearchField(tk.Frame):
+    """深色输入框，带占位提示文字。"""
+
+    def __init__(self, parent, variable, placeholder):
+        super().__init__(parent, background=FIELD, highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=ACCENT)
+        self.variable, self.placeholder = variable, placeholder
+        self.icon = tk.Label(self, text="⌕", bg=FIELD, fg=MUTED, font=(FONT[0], 12))
+        self.icon.pack(side="left", padx=(8, 0))
+        self.entry = tk.Entry(self, textvariable=variable, bg=FIELD, fg=TEXT, relief="flat",
+                              insertbackground=TEXT, font=(FONT[0], 10), borderwidth=0,
+                              selectbackground=SELECTED, selectforeground=TEXT)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(4, 8), pady=6)
+        self.hint = tk.Label(self, text=placeholder, bg=FIELD, fg="#6E7B8F", font=(FONT[0], 10))
+        self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
+        variable.trace_add("write", lambda *_: self.update_hint())
+        self.entry.bind("<FocusIn>", lambda _: self.update_hint(), add=True)
+        self.entry.bind("<FocusOut>", lambda _: self.update_hint(), add=True)
+        self.update_hint()
+
+    def update_hint(self):
+        if self.variable.get():
+            self.hint.place_forget()
+        else:
+            self.hint.place(in_=self.entry, x=1, rely=.5, anchor="w")

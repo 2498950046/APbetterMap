@@ -1,0 +1,131 @@
+"""地图坐标与缓存。"""
+from functools import lru_cache
+import json
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+REGIONS = {"xysg": "新芽山谷", "fls": "弗利斯城邦"}
+SIZE = 8192
+LEVELS = (1, 2, 8)
+
+
+def tile_pixel(x, y, px=0, py=0):
+    return ((x + 16) * 256 + px, (y + 16) * 256 + py)
+
+
+def read_image(path, mode=cv2.IMREAD_COLOR):
+    return cv2.imread(str(path), mode)
+
+
+@lru_cache(maxsize=64)
+def read_tile(path):
+    image = read_image(path) if path.is_file() else None
+    return image if image is not None and image.shape == (256, 256, 3) else None
+
+
+def tile_paths(root, region):
+    result = []
+    for path in sorted((root / "tiles" / region).glob("*.png")):
+        try:
+            x, y = map(int, path.stem.split("_"))
+        except ValueError:
+            continue
+        if -16 <= x < 16 and -16 <= y < 16:
+            result.append((x, y, path))
+    return result
+
+
+def cache_paths(cache, region, factor):
+    stem = f"{region}_z7" + (f"_d{factor}" if factor > 1 else "")
+    return cache / f"{stem}.png", cache / f"{stem}_mask.png"
+
+
+def build_maps(root=ROOT / "maps", status=None):
+    cache = root / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    available = []
+    for region in REGIONS:
+        tiles = tile_paths(root, region)
+        if not tiles:
+            continue
+        signature = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for _, _, p in tiles]
+        stamp = cache / f"{region}.json"
+        if (stamp.exists() and stamp.read_text(encoding="utf-8") == json.dumps(signature)
+                and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
+            available.append(region)
+            continue
+        if status:
+            status("正在生成地图缓存")
+        canvas = np.zeros((SIZE, SIZE, 3), np.uint8)
+        coverage = np.zeros((SIZE, SIZE), np.uint8)
+        complete = True
+        for x, y, path in tiles:
+            tile = read_image(path)
+            if tile is None or tile.shape != (256, 256, 3):
+                complete = False
+                continue
+            left, top = tile_pixel(x, y)
+            canvas[top:top+256, left:left+256] = tile
+            coverage[top:top+256, left:left+256] = 255
+        if not cv2.countNonZero(coverage):
+            del canvas, coverage
+            continue
+        for factor in LEVELS:
+            for array, path in zip((canvas, coverage), cache_paths(cache, region, factor)):
+                level = array if factor == 1 else cv2.resize(
+                    array, (SIZE // factor, SIZE // factor), interpolation=cv2.INTER_AREA)
+                temporary = path.with_name(f"{path.stem}.{time.time_ns()}.tmp.png")
+                if not cv2.imwrite(str(temporary), level, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                    raise OSError(f"无法写入地图缓存 {path}")
+                temporary.replace(path)
+        del canvas, coverage, array, level
+        if complete:
+            temporary = stamp.with_name(f"{stamp.stem}.{time.time_ns()}.tmp")
+            temporary.write_text(json.dumps(signature), encoding="utf-8")
+            temporary.replace(stamp)
+        available.append(region)
+    return available
+
+
+class MapData:
+    def __init__(self, region, cache=ROOT / "maps" / "cache"):
+        self.region = region
+        self.cache = cache
+        self.tiles = cache.parent / "tiles" / region
+        self.display = {}
+        self.levels = {}
+        for factor in LEVELS[1:]:
+            image, mask = cache_paths(cache, region, factor)
+            bgr = read_image(image)
+            coverage = read_image(mask, cv2.IMREAD_GRAYSCALE)
+            if bgr is None or coverage is None:
+                raise OSError(f"无法读取地图缓存 {region}")
+            self.display[factor] = bgr
+            x, y, w, h = cv2.boundingRect(coverage)
+            self.levels[factor] = (bgr[y:y+h, x:x+w], coverage[y:y+h, x:x+w], x, y)
+
+    @property
+    def image(self):
+        image = read_image(cache_paths(self.cache, self.region, 1)[0])
+        if image is None:
+            raise OSError(f"无法读取地图缓存 {self.region}")
+        return image
+
+    def original_crop(self, left, top, right, bottom):
+        crop = np.empty((bottom-top, right-left, 3), np.uint8)
+        for ty in range(top//256, (bottom-1)//256+1):
+            y = ty*256
+            y1, y2 = max(top, y), min(bottom, y+256)
+            for tx in range(left//256, (right-1)//256+1):
+                x = tx*256
+                x1, x2 = max(left, x), min(right, x+256)
+                tile = read_tile(self.tiles / f"{tx-16}_{ty-16}.png")
+                if tile is None:
+                    fallback = self.display[2][y//2:y//2+128, x//2:x//2+128]
+                    tile = cv2.resize(fallback, (256, 256), interpolation=cv2.INTER_LINEAR)
+                crop[y1-top:y2-top, x1-left:x2-left] = tile[y1-y:y2-y, x1-x:x2-x]
+        return crop

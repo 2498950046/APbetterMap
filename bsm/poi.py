@@ -1,0 +1,139 @@
+﻿"""点位分类、检索和可见范围索引。"""
+import base64
+from collections import defaultdict
+from dataclasses import dataclass
+import gzip
+import heapq
+import json
+import math
+import re
+
+from .mapdata import ROOT, SIZE
+
+FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js"}
+ICONS = ROOT / "maps" / "poi" / "icons"
+# 图标、颜色、默认可见、分类标签
+GROUPS = (
+    ("chest", "#9C5A00", True, "宝箱"),
+    ("teleport-star", "#1D5FA6", True, "传送设施 传送点 星脉节点"),
+    ("kibo-puzzle", "#6A44A3", True, "奇波解谜 解谜(雷) 解谜(风) 解谜(水)"),
+    ("astraxiom", "#9C5A00", True, "星律"),
+    ("wumi", "#9C5A00", True, "乌咪"),
+    ("boss", "#B3261E", True, "地区首领"),
+    ("viewpoint", "#9C5A00", True, "观景点"),
+    ("reading", "#9C5A00", True, "阅读物 精装典籍 信件"),
+    ("challenge", "#6A44A3", True, "挑战 探索挑战"),
+    ("egg", "#A3366B", True, "奇波蛋"),
+    ("other-play", "#6A44A3", True, "闪光调查点"),
+    ("egg", "#A3366B", False, "装饰蛋 奇波蛋刷新候选"),
+    ("kibo", "#A3366B", False, "可捕捉奇波 普通生物 奇波候选出生位置"),
+    ("teleport-simple", "#1D5FA6", False, "出生与传送落点"),
+    ("sidequest", "#52483D", False, "支线任务 地区委托"),
+    ("task-point", "#52483D", False, "任务配置点 NPC"),
+    ("repair", "#6A44A3", False, "建筑修复点"),
+    ("altar-part", "#6A44A3", False, "元素祭坛"),
+    ("chest", "#9C5A00", False, "宝箱刷新候选"),
+    ("other-play", "#6A44A3", False, "场景玩法 拍照点 采集物 商店"),
+    ("custom", "#217D77", True, "自定义标记"),
+)
+CATEGORIES = {label: (icon, color, enabled)
+              for icon, color, enabled, labels in GROUPS for label in labels.split()}
+FALLBACK = ("other-play", "#586577", False)
+LANDMARKS = {"boss", "teleport-star", "custom"}
+CELL = 256
+
+
+@dataclass(frozen=True)
+class Point:
+    id: str
+    name: str
+    category: str
+    x: float
+    y: float
+
+
+def enabled(category, filters):
+    return filters.get(category, CATEGORIES.get(category, FALLBACK)[2])
+
+
+def decode(path):
+    match = re.search(r'"([A-Za-z0-9+/=]{100,})"', path.read_text(encoding="utf-8"))
+    if not match:
+        raise ValueError(f"无法解析点位文件 {path}")
+    return json.loads(gzip.decompress(base64.b64decode(match[1])))
+
+
+class POIIndex:
+    def __init__(self, points):
+        self.points = tuple(points)
+        self.grid = defaultdict(list)
+        for p in self.points:
+            self.grid[math.floor(p.x/CELL), math.floor(p.y/CELL)].append(p)
+        self.categories = sorted({p.category for p in self.points})
+        self.search_text = [(p, p.name.casefold(), p.category.casefold()) for p in self.points]
+
+    @classmethod
+    def load(cls, region):
+        payload = decode(ROOT / "maps" / "poi" / FILES[region])
+        return cls(Point(str(p["id"]), p["displayName"] or p["categoryLabel"],
+                         p["categoryLabel"], p["map"]["lng"], SIZE-p["map"]["lat"])
+                   for p in payload["points"] if p["markerType"] != "spawner" and p.get("map"))
+
+    def search(self, query):
+        query = query.strip().casefold()
+        return (p for p, name, label in self.search_text if query in name or query in label)
+
+    def visible(self, center, zoom, width, height, filters, done, hide_done, extras=(), selected=None):
+        x, y = center
+        dx, dy = (width/2+12)/zoom, (height/2+12)/zoom
+        candidates = list(extras)
+        for ix in range(math.floor((x-dx)/CELL), math.floor((x+dx)/CELL)+1):
+            for iy in range(math.floor((y-dy)/CELL), math.floor((y+dy)/CELL)+1):
+                candidates.extend(self.grid.get((ix, iy), ()))
+        occupied = set()
+        ranked = []
+        for p in candidates:
+            if abs(p.x-x) > dx or abs(p.y-y) > dy:
+                continue
+            landmark = CATEGORIES.get(p.category, FALLBACK)[0] in LANDMARKS
+            if p != selected and (not enabled(p.category, filters)
+                                  or (hide_done and p.id in done) or (zoom < .25 and not landmark)):
+                continue
+            # 排序只看固定优先级，不看离视图中心多远：移动时显示哪些点保持稳定，不会闪。
+            ranked.append((p != selected, not landmark, p.category, p.id, p))
+        if selected and all(entry[-1] != selected for entry in ranked):
+            if abs(selected.x-x) <= dx and abs(selected.y-y) <= dy:
+                ranked.append((False, False, "", selected.id, selected))
+        result = []
+        spacing = 23 if zoom >= .25 else 28
+        for *_, p in sorted(ranked, key=lambda entry: entry[:-1]):
+            # 防重叠格子按地图绝对坐标划分（不随视图中心平移），同理避免闪烁。
+            cell = (math.floor(p.x*zoom/spacing), math.floor(p.y*zoom/spacing))
+            if cell not in occupied:
+                result.append(p)
+                occupied.add(cell)
+                if len(result) == 400:
+                    break
+        return result
+
+    def nearby(self, x, y, filters, done, limit=10):
+        # Visit cells in order of their minimum possible distance from the origin.
+        def lower_bound(cell):
+            gx, gy = (v*CELL for v in cell)
+            return max(gx-x, 0, x-gx-CELL)**2 + max(gy-y, 0, y-gy-CELL)**2
+
+        best = []
+        for cell in sorted(self.grid, key=lower_bound):
+            if len(best) == limit and lower_bound(cell) > best[-1][0]:
+                break
+            candidates = ((math.hypot(p.x-x, p.y-y)**2, p.id, p) for p in self.grid[cell]
+                          if p.id not in done and enabled(p.category, filters))
+            best = heapq.nsmallest(limit, (*best, *candidates), key=lambda entry: entry[:2])
+        return [(p, math.sqrt(d), direction(p.x-x, p.y-y)) for d, _, p in best]
+
+
+def direction(dx, dy):
+    if not (dx or dy):
+        return "当前位置"
+    return ("北", "东北", "东", "东南", "南", "西南", "西", "西北")[
+        round(math.atan2(dx, -dy)/(math.pi/4)) % 8]

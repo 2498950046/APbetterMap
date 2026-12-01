@@ -1,0 +1,834 @@
+from collections import Counter, deque
+import logging
+import math
+from time import perf_counter
+import tkinter as tk
+from tkinter import ttk
+
+from PIL import ImageTk
+
+from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
+                      suppress_startup_activation)
+from .config import save
+from .mapdata import REGIONS, SIZE
+from .poi import Point, enabled
+from .render import (BACKGROUND, METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
+                     viewport_image)
+from .store import UserStore
+from .theme import ACCENT, BORDER, FIELD, MUTED, PANEL, TEXT, apply_theme, dark_title, set_noactivate
+from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
+                      rounded_coords)
+
+CHOICES = {"auto": "自动", **REGIONS}
+TRAIL_COLORS = ("#5B4A35", "#7D6440", "#A2814B", "#C9A15A", "#EBC57A")
+TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"))
+
+
+class MapWindow:
+    def __init__(self, root, settings, worker):
+        self.root, self.settings, self.worker = root, settings, worker
+        self.store = UserStore()
+        self.maps = {}
+        self.pois = {}
+        self.choice = settings["region"] if settings["region"] in CHOICES else "auto"
+        self.generation = 0
+        self.region = self.choice if self.choice != "auto" else "xysg"
+        self.fix = self.heading = self.selected = None
+        self.trail = deque(maxlen=35)
+        self.center = (SIZE/2, SIZE/2)
+        self.drag_origin = self.preview_zoom = None
+        self.follow = True
+        self.zoom = min(5, max(.08, float(settings["zoom"])))
+        self.map_cache = None
+        self.pin_images = {}
+        self.pin_items = {}
+        self.marker_view = None
+        self.draw_pending = False
+        self.save_pending = None
+        self.last_nearby = 0
+        self.editing = None
+        self.dirty_layers = True
+
+        apply_theme(root)
+        root.title("蓝原更好的地图 · APbetterMap")
+        try:
+            root.geometry(settings["geometry"])
+        except tk.TclError:
+            root.geometry("840x650-30+80")
+        root.minsize(330, 250)
+        top = ttk.Frame(root, padding=(8, 7, 8, 6))
+        top.pack(fill="x")
+        self.sidebar_button = Pill(top, self.toggle_sidebar, compact=True)
+        self.sidebar_button.grid(row=0, column=0, sticky="w")
+        self.region_picker = Segmented(top, CHOICES.items(), self.choose, self.choice)
+        self.region_picker.grid(row=0, column=1, sticky="w", padx=8)
+        self.follow_button = Pill(top, self.toggle_follow)
+        self.follow_button.grid(row=0, column=2, sticky="w")
+        actions = ttk.Frame(top)
+        Pill(actions, self.recenter, "⌖ 回到当前位置").pack(side="left", padx=(6, 6))
+        for label, steps in (("−", -2), ("+", 2)):
+            Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
+        self.update_follow()
+        actions.grid(row=0, column=3, sticky="w")
+        self.chip = StatusChip(top)
+        self.chip.grid(row=0, column=5, sticky="e")
+        top.columnconfigure(4, weight=1)
+        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, self.chip)
+
+        def arrange_toolbar(event):
+            width = sum(w.winfo_reqwidth() for w in fixed) + 40
+            narrow = event.width < width
+            actions.grid_configure(row=1 if narrow else 0, column=0 if narrow else 3,
+                                   columnspan=3 if narrow else 1, pady=(5, 0) if narrow else 0)
+        top.bind("<Configure>", arrange_toolbar)
+        tk.Frame(root, height=1, bg=BORDER).pack(fill="x")
+
+        self.status = tk.StringVar(value="正在检查地图缓存")
+        status_bar = tk.Frame(root, bg="#151C28")
+        status_bar.pack(side="bottom", fill="x")
+        tk.Frame(status_bar, height=1, bg=BORDER).pack(fill="x")
+        ttk.Label(status_bar, textvariable=self.status, padding=(10, 4), style="Status.TLabel").pack(
+            side="left")
+        ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(10, 4),
+                  style="Status.TLabel").pack(side="right")
+
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        self.sidebar = ttk.Frame(body, width=290, padding=(8, 8, 8, 6))
+        self.sidebar.pack_propagate(False)
+        self.build_sidebar()
+        self.canvas = tk.Canvas(body, background=BACKGROUND, highlightthickness=0)
+        self.canvas.pack(side="right", fill="both", expand=True)
+        self.sidebar_edge = tk.Frame(body, width=1, bg=BORDER)
+        self.layout_sidebar()
+        self.refresh_extras()
+
+        c = self.canvas
+        self.map_item = c.create_image(0, 0, anchor="nw")
+        self.trail_items = []
+        self.ring = c.create_oval(0, 0, 0, 0, outline=ACCENT, width=2, state="hidden")
+        self.player = c.create_image(0, 0, state="hidden")
+        self.player_photos = {}
+        self.scale_item = c.create_image(10, 0, anchor="sw", tags=("scale",))
+        self.scale_key = None
+        self.tooltip_box = rounded(c, 0, 0, 20, 20, 8, fill=FIELD, outline=BORDER, state="hidden")
+        self.tooltip = c.create_text(0, 0, fill=TEXT, anchor="nw", state="hidden",
+                                     font=("Microsoft YaHei UI", 10))
+        self.menu = tk.Menu(c, tearoff=False, bg=FIELD, fg=TEXT, activebackground="#2F4560",
+                            activeforeground=TEXT, relief="flat", borderwidth=1)
+        self.menu.add_command(label="在此添加标记", command=self.add_here)
+        c.bind("<Configure>", lambda _: self.request_draw())
+        c.bind("<MouseWheel>", self.wheel)
+        c.bind("<ButtonPress-1>", self.press)
+        c.bind("<ButtonRelease-1>", self.release)
+        c.bind("<Double-Button-1>", self.double)
+        c.bind("<B1-Motion>", self.drag)
+        c.bind("<Button-3>", self.right_click)
+        c.bind("<Motion>", self.hover)
+        c.bind("<Leave>", lambda _: self.hide_tooltip())
+        root.bind("<Control-f>", self.focus_search)
+        root.bind("<KeyPress-f>", self.follow_key)
+        root.bind("<KeyPress-h>", self.hide_key)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.report_callback_exception = self.callback_error
+        root.after(40, self.poll)
+
+    def build_sidebar(self):
+        self.tab_bar = Segmented(self.sidebar, TABS, self.show_tab, "layers")
+        self.tab_bar.pack(fill="x", pady=(0, 8))
+        self.pages = ttk.Frame(self.sidebar)
+        self.pages.pack(fill="both", expand=True)
+        self.layers = ttk.Frame(self.pages)
+        self.search_tab = ttk.Frame(self.pages)
+        self.nearby_tab = ttk.Frame(self.pages)
+        self.marker_tab = ttk.Frame(self.pages)
+        self.tab_frames = {"layers": self.layers, "search": self.search_tab,
+                           "nearby": self.nearby_tab, "markers": self.marker_tab}
+        self.current_tab = None
+
+        self.hide_done = tk.BooleanVar(value=self.store.data["hide_done"])
+        self.filters = DarkList(self.layers, self.click_filter, self.pin_image)
+
+        self.query = tk.StringVar()
+        self.search_box = SearchField(self.search_tab, self.query, "搜索点位名称或分类…")
+        self.search_box.pack(fill="x", pady=(0, 8))
+        self.search_entry = self.search_box.entry
+        self.search_list = self.make_list(self.search_tab)
+        self.query.trace_add("write", lambda *_: self.refresh_search())
+        self.search_entry.bind("<Return>", lambda _: self.jump_first())
+        self.nearby_label = ttk.Label(self.nearby_tab, style="Muted.TLabel")
+        self.nearby_label.pack(anchor="w", pady=(0, 6))
+        self.nearby_list = self.make_list(self.nearby_tab)
+        self.add_marker_button = Pill(self.marker_tab, lambda: self.edit_marker(*self.center),
+                                      "＋ 在视图中心添加标记", kind="primary")
+        self.add_marker_button.pack(fill="x", pady=(0, 8))
+        self.editor = ttk.Frame(self.marker_tab)
+        self.marker_name = tk.StringVar()
+        self.marker_field = SearchField(self.editor, self.marker_name, "标记名称")
+        self.marker_field.icon.configure(text="✎")
+        self.marker_field.pack(fill="x", pady=(0, 6))
+        self.marker_entry = self.marker_field.entry
+        self.marker_entry.bind("<Return>", lambda _: self.commit_marker())
+        self.marker_entry.bind("<Escape>", lambda _: self.cancel_marker())
+        editor_buttons = ttk.Frame(self.editor)
+        editor_buttons.pack(fill="x")
+        Pill(editor_buttons, self.commit_marker, "保存", kind="primary").pack(side="left")
+        Pill(editor_buttons, self.cancel_marker, "取消").pack(side="left", padx=6)
+        self.marker_list = self.make_list(self.marker_tab)
+        ttk.Label(self.marker_tab, text="提示：在地图空白处右键也能添加", style="Muted.TLabel",
+                  padding=(2, 6, 0, 0)).pack(anchor="w", side="bottom")
+
+        card = tk.Frame(self.sidebar, bg=FIELD, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x", pady=(8, 0))
+        head = tk.Frame(card, bg=FIELD)
+        head.pack(fill="x", padx=10, pady=(9, 4))
+        self.detail_icon = tk.Label(head, bg=FIELD)
+        self.detail_title = tk.Label(head, text="未选中点位", bg=FIELD, fg=TEXT, anchor="w", justify="left",
+                                     font=("Microsoft YaHei UI", 10, "bold"), wraplength=210)
+        self.detail_title.pack(side="left", fill="x", expand=True)
+        self.detail = tk.StringVar(value="点击地图上的点位查看详情；双击或右键可直接标记完成")
+        self.detail_text = tk.Label(card, textvariable=self.detail, bg=FIELD, fg=MUTED, anchor="w",
+                                    justify="left", font=("Microsoft YaHei UI", 9), wraplength=250)
+        self.detail_text.pack(fill="x", padx=10, pady=(0, 6))
+        self.detail_actions = tk.Frame(card, bg=FIELD)
+        self.detail_actions.pack(fill="x", padx=8, pady=(0, 8))
+        self.done_button = Pill(self.detail_actions, self.toggle_selected, "标记完成", kind="primary",
+                                background=FIELD)
+        self.center_button = Pill(self.detail_actions, lambda: self.jump(self.selected), "居中",
+                                  background=FIELD)
+        self.rename_button = Pill(self.detail_actions, self.rename_marker, "重命名", background=FIELD)
+        self.delete_button = Pill(self.detail_actions, self.delete_marker, "删除", kind="danger",
+                                  background=FIELD)
+        self.show_tab("layers")
+
+    def show_tab(self, key):
+        if key == self.current_tab:
+            return
+        for frame in self.tab_frames.values():
+            frame.pack_forget()
+        self.tab_frames[key].pack(fill="both", expand=True)
+        self.current_tab = key
+        self.tab_bar.set(key)
+
+    def pin_image(self, category, done=False):
+        key = category, done
+        if key not in self.pin_images:
+            self.pin_images[key] = ImageTk.PhotoImage(pin(*key), master=self.root)
+        return self.pin_images[key]
+
+    def make_list(self, parent):
+        listing = DarkList(parent, lambda i: self.jump(listing.points[i]), self.pin_image)
+        return listing
+
+    def set_list(self, listing, points, labels, suffixes=None):
+        selected = next((i for i, point in enumerate(points) if point == self.selected), None)
+        listing.points = points
+        suffixes = suffixes if suffixes is not None else ("",)*len(points)
+        done = self.done
+        listing.set_rows((Row(label, point.category, suffix, done=point.id in done)
+                          for point, label, suffix in zip(points, labels, suffixes)), selected)
+
+    def layout_sidebar(self):
+        collapsed = self.store.data["collapsed"]
+        self.sidebar_button.update_label("▶ 侧栏" if collapsed else "◀ 侧栏")
+        if collapsed:
+            self.sidebar.pack_forget()
+            self.sidebar_edge.pack_forget()
+        else:
+            self.sidebar.pack(side="left", fill="y", before=self.canvas)
+            self.sidebar_edge.pack(side="left", fill="y", before=self.canvas)
+
+    def toggle_sidebar(self):
+        self.store.data["collapsed"] = not self.store.data["collapsed"]
+        self.layout_sidebar()
+        self.schedule_save()
+
+    def rebuild_filters(self):
+        index = self.pois.get(self.region)
+        points = (index.points if index else ()) + tuple(self.extra_points())
+        totals = Counter(p.category for p in points)
+        done = self.done
+        completed = Counter(p.category for p in points if p.id in done)
+        filters = self.store.data["filters"]
+        categories = totals.keys() | {"自定义标记"}
+        self.filter_actions = [()]
+        rows = [Row("隐藏已完成 (H)", toggle=self.hide_done.get())]
+        for header, group in layer_groups(categories, totals, completed, lambda c: enabled(c, filters)):
+            rows.append(header)
+            self.filter_actions.append(tuple(row.category for row in group))
+            for row in group:
+                rows.append(row)
+                self.filter_actions.append((row.category,))
+        self.filters.set_rows(rows, self.filters.selected)
+
+    def click_filter(self, index):
+        categories = self.filter_actions[index]
+        if not categories:
+            self.hide_done.set(not self.hide_done.get())
+            self.change_hide()
+            return
+        value = not self.filters.rows[index].toggle
+        self.store.data["filters"].update(dict.fromkeys(categories, value))
+        self.layers_changed()
+
+    def change_hide(self):
+        self.store.data["hide_done"] = self.hide_done.get()
+        if self.hide_done.get() and self.selected and self.selected.id in self.done:
+            self.select_point(None)
+        self.layers_changed()
+
+    def layers_changed(self):
+        self.schedule_save()
+        self.rebuild_filters()
+        self.dirty_layers = True
+        self.refresh_nearby()
+        self.request_draw()
+
+    def schedule_save(self):
+        if self.save_pending is None:
+            self.save_pending = self.root.after(1200, self.flush_store)
+
+    def flush_store(self):
+        self.save_pending = None
+        try:
+            self.store.save()
+        except OSError:
+            logging.exception("保存用户数据失败")
+            self.status.set("保存用户数据失败")
+
+    @property
+    def done(self):
+        return self.store.done(self.region)
+
+    def extra_points(self):
+        return [Point(entry["id"], entry["name"], "自定义标记", entry["x"], entry["y"])
+                for entry in self.store.markers(self.region)]
+
+    def refresh_extras(self, refresh_search=True):
+        extras = self.extra_points()
+        markers = [p for p in extras if p.category == "自定义标记"]
+        self.set_list(self.marker_list, markers, (p.name for p in markers))
+        if refresh_search:
+            self.rebuild_filters()
+            self.refresh_search()
+
+    def refresh_search(self):
+        query = self.query.get().strip()
+        index = self.pois.get(self.region)
+        if query:
+            extra = (p for p in self.extra_points() if query.casefold() in p.name.casefold()
+                     or query.casefold() in p.category.casefold())
+            results = list(extra)
+            if index:
+                results.extend(index.search(query))
+        else:
+            results = []
+        self.set_list(self.search_list, results, (p.name for p in results), (p.category for p in results))
+
+    def refresh_nearby(self):
+        self.last_nearby = perf_counter()
+        index = self.pois.get(self.region)
+        located = self.fix is not None
+        origin = (self.fix.x, self.fix.y) if located else self.center
+        self.nearby_label.configure(text="离你最近的未完成点位" if located else "未定位 · 以视图中心计算")
+        hits = index.nearby(*origin, self.store.data["filters"], self.done) if index else []
+        self.set_list(self.nearby_list, [p for p, _, _ in hits],
+                      (p.name for p, _, _ in hits),
+                      (f"{distance * METERS_PER_PIXEL[self.region]:.0f} 米 · {angle}"
+                       if self.region in METERS_PER_PIXEL else f"{distance:.0f} 像素 · {angle}"
+                       for _, distance, angle in hits))
+
+    def ensure_sidebar(self):
+        if self.store.data["collapsed"]:
+            self.toggle_sidebar()
+
+    def focus_search(self, _):
+        self.ensure_sidebar()
+        self.show_tab("search")
+        self.search_entry.focus_set()
+        return "break"
+
+    def jump_first(self):
+        if self.search_list.points:
+            self.jump(self.search_list.points[0])
+
+    def jump(self, point):
+        self.center = self.clamped(point.x, point.y)
+        self.follow = False
+        self.update_follow()
+        if self.fix is None:
+            self.preview_zoom = max(.4, self.view_zoom())
+        else:
+            self.zoom = max(.4, self.zoom)
+        self.select_point(point)
+
+    def select_point(self, point):
+        self.selected = point
+        self.detail_icon.pack_forget()
+        for button in (self.done_button, self.center_button, self.rename_button, self.delete_button):
+            button.pack_forget()
+        if point is None:
+            self.detail_title.configure(text="未选中点位")
+            self.detail.set("点击地图上的点位查看详情；双击或右键可直接标记完成")
+        else:
+            is_done = point.id in self.done
+            self.detail_icon.configure(image=self.pin_image(point.category, is_done))
+            self.detail_icon.pack(side="left", anchor="n", padx=(0, 8), before=self.detail_title)
+            self.detail_title.configure(text=point.name)
+            lines = [point.category + ("  ·  已完成" if is_done else "")]
+            if self.fix is not None and self.fix.region == self.region:
+                meters = METERS_PER_PIXEL.get(self.region)
+                distance = math.hypot(point.x-self.fix.x, point.y-self.fix.y)
+                lines.append(f"距离 {distance*meters:.0f} 米" if meters else f"距离 {distance:.0f}")
+            lines.append(f"坐标 {point.x:.0f}, {point.y:.0f}")
+            self.detail.set("\n".join(lines))
+            if point.category == "自定义标记":
+                self.rename_button.pack(side="left")
+                self.delete_button.pack(side="left", padx=6)
+            else:
+                self.done_button.kind = "normal" if is_done else "primary"
+                self.done_button.update_label("取消完成" if is_done else "✓ 标记完成")
+                self.done_button.pack(side="left")
+            self.center_button.pack(side="left", padx=6 if point.category != "自定义标记" else 0)
+        for listing in (self.search_list, self.nearby_list, self.marker_list):
+            selected = next((i for i, candidate in enumerate(listing.points) if candidate == point), None)
+            listing.set_rows((Row(row.label, row.category, row.suffix, done=candidate.id in self.done)
+                              for row, candidate in zip(listing.rows, listing.points)), selected)
+        self.dirty_layers = True
+        self.request_draw()
+
+    def toggle_selected(self):
+        point = self.selected
+        if point and point.category != "自定义标记":
+            is_done = self.store.toggle(self.region, point.id)
+            self.select_point(None if is_done and self.hide_done.get() else point)
+            self.rebuild_filters()
+            self.refresh_nearby()
+
+    def add_here(self):
+        self.edit_marker(*self.context_coords)
+
+    def edit_marker(self, x, y, point=None):
+        self.ensure_sidebar()
+        self.show_tab("markers")
+        self.editing = self.region, x, y, point
+        self.editor.pack(fill="x", pady=(0, 8), after=self.add_marker_button)
+        self.marker_name.set(point.name if point else "新标记")
+        self.marker_entry.focus_set()
+        self.marker_entry.selection_range(0, "end")
+
+    def cancel_marker(self):
+        self.editing = None
+        self.editor.pack_forget()
+
+    def commit_marker(self):
+        name = self.marker_name.get().strip()
+        if not self.editing or not name:
+            return
+        region, x, y, point = self.editing
+        if point:
+            entry = next(entry for entry in self.store.markers(region) if entry["id"] == point.id)
+            entry["name"] = name
+            self.store.save()
+        else:
+            entry = self.store.add_marker(region, name, x, y)
+        self.cancel_marker()
+        self.refresh_extras()
+        self.select_point(Point(entry["id"], name, "自定义标记", x, y))
+
+    def rename_marker(self):
+        if self.selected:
+            self.edit_marker(self.selected.x, self.selected.y, self.selected)
+
+    def delete_marker(self):
+        if not self.selected:
+            return
+        if self.editing:
+            self.cancel_marker()
+        entries = self.store.markers(self.region)
+        entries[:] = [entry for entry in entries if entry["id"] != self.selected.id]
+        self.store.save()
+        self.refresh_extras()
+        self.select_point(None)
+
+    def show(self, previous=None):
+        previous = previous or foreground()
+        with suppress_startup_activation():
+            self.root.update_idletasks()
+            child = self.root.winfo_id()
+            hwnd = ancestor(child, 2)
+            before_map = hwnd and hwnd != child
+            if before_map:
+                previous_style = set_noactivate(hwnd, True)
+                dark_title(hwnd)
+            self.root.deiconify()
+            self.root.update_idletasks()
+            hwnd = ancestor(child, 2)
+            if not before_map:
+                previous_style = set_noactivate(hwnd, True)
+                dark_title(hwnd)
+            show_window(hwnd, 4)  # SW_SHOWNOACTIVATE
+        self.root.after(1000, lambda: set_noactivate(hwnd, previous_style))
+        # 兜底：启动后 3 秒内如果系统仍把前台给了本窗口（用户没点它），把前台还给原窗口（通常是游戏）。
+        deadline = perf_counter() + 3
+
+        def guard():
+            if (previous and previous != hwnd and foreground() in (hwnd, None, 0)
+                    and not mouse_down() and is_window(previous)):
+                set_foreground(previous)
+                logging.info("启动时把前台还给原窗口")
+            if perf_counter() < deadline:
+                self.root.after(30, guard)
+        guard()
+
+    def callback_error(self, error_type, error, traceback):
+        logging.error("界面错误", exc_info=(error_type, error, traceback))
+        self.status.set("界面错误，请查看日志")
+
+    def choose(self, value):
+        self.choice = value
+        self.generation += 1
+        self.worker.selection.put((self.generation, None if self.choice == "auto" else self.choice))
+        self.trail.clear()
+        self.fix = self.heading = self.preview_zoom = None
+        if self.follow:
+            self.center = (SIZE/2, SIZE/2)
+        if self.choice != "auto":
+            self.set_region(self.choice)
+        self.status.set(f"{REGIONS[self.region]}  ·  搜索中")
+        self.refresh_nearby()
+        self.request_draw()
+
+    def set_region(self, region):
+        if self.region != region:
+            self.region = region
+            self.center = (SIZE/2, SIZE/2)
+            self.trail.clear()
+            self.cancel_marker()
+            self.select_point(None)
+            self.refresh_extras()
+            self.last_nearby = 0
+
+    def recenter(self):
+        self.follow = True
+        if self.fix:
+            self.center = self.fix.x, self.fix.y
+        else:
+            self.preview_zoom = None
+            self.center = (SIZE/2, SIZE/2)
+        self.update_follow()
+        self.request_draw()
+
+    def toggle_follow(self):
+        if self.follow:
+            self.follow = False
+            self.update_follow()
+        else:
+            self.recenter()
+
+    def update_follow(self):
+        self.follow_button.update_label("◉ 跟随中" if self.follow else "○ 跟随", self.follow)
+
+    def follow_key(self, event):
+        if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)) and not event.state & 4:
+            self.toggle_follow()
+
+    def hide_key(self, event):
+        if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox)) and not event.state & 4:
+            self.hide_done.set(not self.hide_done.get())
+            self.change_hide()
+
+    def view_zoom(self):
+        if self.preview_zoom is not None:
+            return self.preview_zoom
+        if self.fix is None:
+            return max(1, min(self.canvas.winfo_width(), self.canvas.winfo_height()))/SIZE
+        return self.zoom
+
+    @staticmethod
+    def clamped(x, y):
+        return min(SIZE, max(0, x)), min(SIZE, max(0, y))
+
+    def wheel(self, event):
+        self.adjust_zoom(event.delta/120, (event.x, event.y))
+
+    def adjust_zoom(self, steps, anchor=None):
+        old = self.view_zoom()
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        minimum = min(.08, width/SIZE, height/SIZE)
+        zoom = min(5, max(minimum, old * 1.16**steps))
+        if self.fix is None:
+            self.preview_zoom = zoom
+        else:
+            self.zoom = zoom
+        self.follow = False
+        self.update_follow()
+        ax, ay = anchor if anchor is not None else (width/2, height/2)
+        x, y = ax-width/2, ay-height/2
+        scale = 1/old - 1/zoom
+        self.center = self.clamped(self.center[0]+x*scale, self.center[1]+y*scale)
+        self.hide_tooltip()
+        self.request_draw()
+
+    def press(self, event):
+        self.canvas.focus_set()
+        self.drag_origin = (event.x, event.y, *self.center, self.view_zoom())
+        self.dragged = False
+
+    def drag(self, event):
+        if self.drag_origin is None:
+            return
+        x, y, start_x, start_y, zoom = self.drag_origin
+        if not self.dragged and math.hypot(event.x-x, event.y-y) < 4:
+            return
+        self.dragged = True
+        self.follow = False
+        self.update_follow()
+        self.center = self.clamped(start_x-(event.x-x)/zoom, start_y-(event.y-y)/zoom)
+        self.hide_tooltip()
+        self.request_draw()
+
+    def release(self, event):
+        if self.drag_origin is not None and not self.dragged:
+            point = self.hit(event)
+            if point:
+                self.ensure_sidebar()
+            self.select_point(point)
+        self.drag_origin = None
+
+    def hit(self, event):
+        items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        return next((self.pin_items[item] for item in reversed(items) if item in self.pin_items), None)
+
+    def double(self, event):
+        self.drag_origin = None
+        point = self.hit(event)
+        if point:
+            self.select_point(point)
+            self.toggle_selected()
+
+    def right_click(self, event):
+        point = self.hit(event)
+        if point:
+            self.select_point(point)
+            self.toggle_selected()
+        else:
+            width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+            zoom = self.view_zoom()
+            self.context_coords = self.clamped(self.center[0]+(event.x-width/2)/zoom,
+                                               self.center[1]+(event.y-height/2)/zoom)
+            try:
+                self.menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self.menu.grab_release()
+
+    def hover(self, event):
+        point = self.hit(event)
+        if not point:
+            self.hide_tooltip()
+            return
+        c = self.canvas
+        c.itemconfigure(self.tooltip, text=point.name, state="normal")
+        c.coords(self.tooltip, event.x+14, event.y-26)
+        bounds = c.bbox(self.tooltip)
+        c.move(self.tooltip, min(0, c.winfo_width()-bounds[2]-6), max(0, 6-bounds[1]))
+        x1, y1, x2, y2 = c.bbox(self.tooltip)
+        c.coords(self.tooltip_box, *rounded_coords(x1-7, y1-4, x2+7, y2+4, 7))
+        c.itemconfigure(self.tooltip_box, state="normal")
+        c.tag_raise(self.tooltip_box)
+        c.tag_raise(self.tooltip)
+
+    def hide_tooltip(self):
+        self.canvas.itemconfigure(self.tooltip, state="hidden")
+        self.canvas.itemconfigure(self.tooltip_box, state="hidden")
+
+    def poll(self):
+        try:
+            for event, payload in self.worker.drain():
+                if event == "maps":
+                    self.maps = payload
+                    self.marker_view = None
+                    self.map_cache = None
+                    if self.choice == "auto" and self.region not in self.maps and self.maps:
+                        self.set_region(next(iter(self.maps)))
+                elif event == "pois":
+                    self.pois = payload
+                    self.refresh_extras()
+                    self.last_nearby = 0
+                    self.dirty_layers = True
+                elif event == "status":
+                    self.status.set(payload)
+                elif event == "frame":
+                    generation, fix, state, elapsed, fps, heading = payload
+                    if generation != self.generation:
+                        continue
+                    if fix:
+                        previous = self.fix
+                        self.set_region(fix.region)
+                        if previous is None and self.follow:
+                            self.center = (fix.x, fix.y)
+                        if previous is None and self.preview_zoom and not self.follow:
+                            self.zoom = self.preview_zoom
+                            self.preview_zoom = None
+                        if state == "已定位" and (not self.trail or self.trail[-1] != (fix.x, fix.y)):
+                            self.trail.append((fix.x, fix.y))
+                    elif self.fix:
+                        self.preview_zoom = self.zoom
+                        self.trail.clear()
+                        self.last_nearby = 0
+                    self.fix, self.heading = fix, heading
+                    if fix and self.follow:
+                        self.preview_zoom = None
+                    level = "ok" if state == "已定位" else (
+                        "wait" if state.startswith(("跟踪中", "搜索中")) else "off")
+                    self.chip.update_state(state, level)
+                    score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
+                    self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
+            now = perf_counter()
+            if now-self.last_nearby >= .5:
+                self.refresh_nearby()
+            if self.fix and self.follow:
+                dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
+                fraction = 1 if math.hypot(dx, dy)*self.view_zoom() < .8 else .33
+                self.center = self.center[0]+dx*fraction, self.center[1]+dy*fraction
+            self.request_draw()
+        finally:
+            self.root.after(40, self.poll)
+
+    def request_draw(self):
+        if not self.draw_pending:
+            self.draw_pending = True
+            self.root.after_idle(self.draw)
+
+    def draw_map(self, data, width, height, zoom):
+        c = self.canvas
+        if not data:
+            c.itemconfigure(self.map_item, image="")
+            self.map_cache = None
+            return
+        margin = 72
+        key = data, width, height, zoom
+        cached = self.map_cache
+        if cached and cached[0] == key:
+            dx = (cached[1][0]-self.center[0])*zoom
+            dy = (cached[1][1]-self.center[1])*zoom
+            if max(abs(dx), abs(dy)) <= margin-2:
+                c.coords(self.map_item, cached[2]+round(dx), cached[3]+round(dy))
+                return
+        visible = viewport_image(data, self.center, zoom, width+margin*2, height+margin*2)
+        if visible:
+            image, x, y = visible
+            self.map_photo = ImageTk.PhotoImage(image, master=self.root)
+            c.itemconfigure(self.map_item, image=self.map_photo)
+            c.coords(self.map_item, x-margin, y-margin)
+            self.map_cache = key, self.center, x-margin, y-margin
+        else:
+            c.itemconfigure(self.map_item, image="")
+            self.map_cache = None
+
+    def draw(self):
+        self.draw_pending = False
+        c = self.canvas
+        width, height = c.winfo_width(), c.winfo_height()
+        if min(width, height) <= 1:
+            return
+        zoom = self.view_zoom()
+        view = self.region, self.center, zoom, width, height
+        changed_view = view != self.marker_view
+        if changed_view:
+            self.draw_map(self.maps.get(self.region), width, height, zoom)
+
+        def screen(x, y):
+            return screen_point(x, y, self.center, zoom, width, height)
+
+        if changed_view or self.dirty_layers:
+            self.draw_pins(screen, width, height, zoom)
+            self.marker_view = view
+            self.dirty_layers = False
+            scale_key = self.region, zoom
+            if self.scale_key != scale_key:
+                self.scale_photo = ImageTk.PhotoImage(scale_pill(*scale_key), master=self.root)
+                c.itemconfigure(self.scale_item, image=self.scale_photo)
+                self.scale_key = scale_key
+            c.coords(self.scale_item, 10, height-9)
+            c.tag_raise("scale")
+            c.tag_raise(self.tooltip_box)
+            c.tag_raise(self.tooltip)
+
+        self.draw_trail(screen)
+        if self.fix and self.fix.region == self.region:
+            x, y = screen(self.fix.x, self.fix.y)
+            step = None if self.heading is None else round(self.heading/5) % 72
+            if step not in self.player_photos:
+                self.player_photos[step] = ImageTk.PhotoImage(player_marker(step), master=self.root)
+            c.itemconfigure(self.player, image=self.player_photos[step], state="normal")
+            c.coords(self.player, x, y)
+            c.tag_raise(self.player)
+            c.tag_raise("scale")
+            c.tag_raise(self.tooltip_box)
+            c.tag_raise(self.tooltip)
+        else:
+            c.itemconfigure(self.player, state="hidden")
+
+    def draw_trail(self, screen):
+        """轨迹分段画，越旧越暗，像渐隐。"""
+        c = self.canvas
+        points = [screen(*p) for p in self.trail]
+        segments = max(0, len(points)-1)
+        while len(self.trail_items) < segments:
+            item = c.create_line(0, 0, 0, 0, width=3, capstyle="round", joinstyle="round")
+            c.tag_lower(item, self.ring)
+            self.trail_items.append(item)
+        for i, item in enumerate(self.trail_items):
+            if i < segments:
+                shade = TRAIL_COLORS[min(len(TRAIL_COLORS)-1, (i+1)*len(TRAIL_COLORS)//max(1, segments))]
+                c.coords(item, *points[i], *points[i+1])
+                c.itemconfigure(item, fill=shade, state="normal")
+            else:
+                c.itemconfigure(item, state="hidden")
+
+    def draw_pins(self, screen, width, height, zoom):
+        c = self.canvas
+        index = self.pois.get(self.region)
+        extras = self.extra_points()
+        done = self.done
+        filters = self.store.data["filters"]
+        if index:
+            points = index.visible(self.center, zoom, width, height, filters, done,
+                                   self.hide_done.get(), extras, self.selected)
+        else:
+            points = [p for p in extras if enabled(p.category, filters) or p == self.selected]
+        existing = {p.id: item for item, p in self.pin_items.items()}
+        self.pin_items = {}
+        for p in points:
+            photo = self.pin_image(p.category, p.id in done)
+            item = existing.pop(p.id, None)
+            x, y = screen(p.x, p.y)
+            if item is None:
+                item = c.create_image(x, y, image=photo, tags=("pin",))
+                c.tag_lower(item, self.ring)
+            else:
+                c.coords(item, x, y)
+                if c.itemcget(item, "image") != str(photo):
+                    c.itemconfigure(item, image=photo)
+            self.pin_items[item] = p
+        for item in existing.values():
+            c.delete(item)
+        if self.selected in points:
+            x, y = screen(self.selected.x, self.selected.y)
+            c.coords(self.ring, x-13, y-13, x+13, y+13)
+            c.itemconfigure(self.ring, state="normal")
+        else:
+            c.itemconfigure(self.ring, state="hidden")
+
+    def close(self):
+        if self.save_pending is not None:
+            self.root.after_cancel(self.save_pending)
+            self.flush_store()
+        try:
+            save({**self.settings, "geometry": self.root.geometry(),
+                  "zoom": round(self.zoom, 4), "region": self.choice})
+        except OSError:
+            logging.exception("保存设置失败")
+        self.worker.stop.set()
+        self.root.destroy()
