@@ -1,4 +1,4 @@
-﻿# 蓝原更好的地图 APbetterMap
+# 蓝原更好的地图 APbetterMap
 
 《蓝色星原：旅谣》PC 版的外置大地图工具。它只**截屏读取**游戏左上角的小地图，识别你在大地图上的位置，并在自己的窗口里显示大地图、玩家朝向和互动地图点位。
 
@@ -8,9 +8,9 @@
 
 ## 下载运行（推荐）
 
-1. 到 [Releases](https://github.com/KaCarl19/APbetterMap/releases) 下载 `APbetterMap-*-win64.zip`，解压到一个可写的文件夹（不要放在 `C:\Program Files` 里）。
-2. 双击 `APbetterMap.exe`。不需要安装 Python。
-3. 首次运行时，地图窗口会提示「需要下载地图素材」，点「下载素材」后才会从原站下载（约 62 MB；为控制请求频率，约需 9 分钟或更久）。之后会自动生成约 250 MB 的地图缓存。
+1. 到 [Releases](https://github.com/KaCarl19/APbetterMap/releases) 下载 `APbetterMap-*-win64-full.zip`（已附带地图素材），解压到一个可写的文件夹（不要放在 `C:\Program Files` 里）。
+2. 双击 `APbetterMap.exe`。不需要安装 Python，也不需要再下载素材。
+3. 首次运行会自动生成约 250 MB 的地图缓存（十几秒），之后直接使用。
 
 设置、缓存、完成记录和日志都保存在 exe 所在的文件夹里，删除该文件夹即可完全卸载。
 
@@ -22,7 +22,7 @@
 pip install numpy opencv-python mss pillow
 ```
 
-仓库**不附带**第三方地图素材。源码运行时同样可以在应用内点「下载素材」，或使用下面的命令：
+仓库本身不附带第三方地图素材。请到 Releases 下载 `APbetterMap-assets-*.zip`，解压到项目根目录（得到 `maps/tiles/` 和 `maps/poi/`）。**请优先使用 Releases 里的素材包**，避免给原站服务器增加负载；只有素材包失效时，才用应用内的「下载素材」或下面的脚本从原站获取：
 
 ```powershell
 python tools/fetch_tiles.py   # B站 Wiki 底图瓦片，约 60 MB
@@ -70,13 +70,13 @@ python tools/make_icon.py                      # 重新生成 assets/app.ico
 
 | 素材 | 来源 | 获取方式 |
 | --- | --- | --- |
-| 大地图底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（wiki.biligame.com/ap） | `tools/fetch_tiles.py` 从原站下载 |
-| 互动地图点位数据、点位图标 | 星原档案室 互动地图（promilia.wiki） | `tools/fetch_poi.py` 从原站下载 |
+| 大地图底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（wiki.biligame.com/ap） | Releases 素材包附带；备用：`tools/fetch_tiles.py` |
+| 互动地图点位数据、点位图标 | 星原档案室 互动地图（promilia.wiki） | Releases 素材包附带；备用：`tools/fetch_poi.py` |
 | 游戏画面、地图美术、图标原画 | 《蓝色星原：旅谣》（积咪网络开发、蛮啾网络发行） | 由上述站点整理，本项目不直接提取游戏文件 |
 
-- 本仓库**不包含、不分发**上述素材。应用和脚本支持用户从原站下载素材，供个人使用。请遵守各站点的使用条款，不要高频请求或二次分发这些素材。
+- Git 仓库本身不包含上述素材。为避免每位用户都去原站重复抓取、给原站服务器带来压力，**Releases 发布包中附带了一份素材副本**，并保留来源说明（包内 `素材来源与免责声明.txt`）。本项目**未获得**上述站点或游戏官方的授权；附带素材仅供个人非商业使用，请勿二次分发或用于商业用途。
 - 点位数据由社区从游戏配置中整理，**不保证准确、完整或与当前游戏版本一致**，可能包含未开放或已变更的内容。
 - 本工具仅供学习交流和个人游戏辅助，禁止用于商业用途。使用本工具产生的任何后果（包括但不限于账号风险）由使用者自行承担。本工具只读取屏幕画面，不与游戏进程交互。
-- 如果相关权利人认为本项目有不妥之处，请通过 GitHub Issue 联系，我们会及时调整或删除相关内容。
+- 如果相关权利人认为本项目有不妥之处（包括发布包中附带的素材），请通过 [GitHub Issue](https://github.com/KaCarl19/APbetterMap/issues) 联系，我们会及时删除相关素材或调整获取方式。
 
 本项目自身的代码（不含上述第三方素材）仅供个人学习参考。
