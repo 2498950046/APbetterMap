@@ -646,6 +646,7 @@ class MapWindow:
 
     def hide_tooltip(self):
         self.canvas.itemconfigure(self.tooltip, state="hidden")
+        self.canvas.itemconfigure(self.tooltip_box, state="hidden")
 
     def build_assets_card(self):
         card = self.assets_card = tk.Frame(self.canvas, bg=PANEL, highlightbackground=BORDER,
@@ -733,7 +734,6 @@ class MapWindow:
         self.assets_download.pack(side="left", before=self.assets_readme)
         if self.assets_offer.winfo_manager():
             self.assets_later.pack(side="left")
-        self.canvas.itemconfigure(self.tooltip_box, state="hidden")
 
     def poll(self):
         try:

@@ -114,15 +114,17 @@ class DarkList(ttk.Frame):
         self.offset = 0
         self.on_click, self.image_for = on_click, image_for
         self.canvas = tk.Canvas(self, bg=FIELD, highlightthickness=0, takefocus=True)
-        self.bar = ttk.Scrollbar(self, style="Dark.Vertical.TScrollbar", command=self.scroll)
-        self.bar.pack(side="right", fill="y")
+        self.thumb_hover = False
+        self.thumb_drag = None  # (按下时的 y, 按下时的 offset)
         c = self.canvas
-        c.pack(side="left", fill="both", expand=True)
+        c.pack(fill="both", expand=True)
         c.bind("<Configure>", lambda _: self.paint())
         c.bind("<MouseWheel>", lambda e: self.scroll("scroll", -int(e.delta/120)*3, "units"))
         c.bind("<Motion>", self.motion)
-        c.bind("<Leave>", lambda _: self.set_hover(None))
+        c.bind("<Leave>", lambda _: self.leave())
         c.bind("<Button-1>", self.click)
+        c.bind("<B1-Motion>", self.drag_thumb)
+        c.bind("<ButtonRelease-1>", self.release_thumb)
         c.bind("<Up>", lambda _: self.step(-1))
         c.bind("<Down>", lambda _: self.step(1))
         c.bind("<Return>", lambda _: self.activate())
@@ -143,9 +145,50 @@ class DarkList(ttk.Frame):
         self.paint()
         return "break"
 
+    # —— 自绘细滚动条：贴右边缘，悬停变粗变亮，可拖动，点轨道翻页 ——
+    def thumb(self):
+        height = self.canvas.winfo_height()
+        total = len(self.rows)*ROW_HEIGHT
+        if total <= height or height <= 1:
+            return None
+        size = max(28, height*height/total)
+        top = (height-size)*self.offset/max(1, total-height)
+        return top, top+size
+
+    def on_bar(self, x):
+        return x >= self.canvas.winfo_width()-12 and self.thumb() is not None
+
+    def drag_thumb(self, event):
+        if self.thumb_drag is None:
+            return
+        y0, offset0 = self.thumb_drag
+        height = self.canvas.winfo_height()
+        total = len(self.rows)*ROW_HEIGHT
+        top, bottom = self.thumb()
+        track = max(1, height-(bottom-top))
+        self.offset = round(offset0+(event.y-y0)*(total-height)/track)
+        self.paint()
+
+    def release_thumb(self, _):
+        if self.thumb_drag is not None:
+            self.thumb_drag = None
+            self.paint()
+
     def motion(self, event):
+        over = self.on_bar(event.x)
+        if over != self.thumb_hover:
+            self.thumb_hover = over
+            self.paint()
+        if over:
+            self.set_hover(None)
+            return
         row = (event.y+self.offset)//ROW_HEIGHT
         self.set_hover(row if row < len(self.rows) else None)
+
+    def leave(self):
+        self.thumb_hover = False
+        self.hover = None
+        self.paint()
 
     def set_hover(self, row):
         if row != self.hover:
@@ -154,6 +197,13 @@ class DarkList(ttk.Frame):
 
     def click(self, event):
         self.canvas.focus_set()
+        if self.on_bar(event.x):
+            top, bottom = self.thumb()
+            if top <= event.y <= bottom:
+                self.thumb_drag = (event.y, self.offset)
+            else:  # 点轨道：翻一页
+                self.scroll("scroll", -1 if event.y < top else 1, "pages")
+            return
         row = (event.y+self.offset)//ROW_HEIGHT
         if row < len(self.rows):
             self.selected = row
@@ -179,14 +229,14 @@ class DarkList(ttk.Frame):
         width, height = c.winfo_width(), c.winfo_height()
         total = len(self.rows)*ROW_HEIGHT
         self.offset = min(max(self.offset, 0), max(0, total-height))
-        self.bar.set(self.offset/max(1, total), min(1, (self.offset+height)/max(1, total)))
         c.delete("all")
+        scrollable = total > height
         for i in range(self.offset//ROW_HEIGHT, min(len(self.rows), (self.offset+height)//ROW_HEIGHT+1)):
             row = self.rows[i]
             y = i*ROW_HEIGHT-self.offset
             if i in (self.hover, self.selected):
                 rounded(c, 3, y+1, width-3, y+31, 7, fill=SELECTED if i == self.selected else HOVER)
-            left, right = 10, width-9
+            left, right = 10, width-(15 if scrollable else 9)
             if row.toggle is not None:
                 rounded(c, right-26, y+9, right, y+23, 7, fill=ON if row.toggle else OFF)
                 knob = right-7 if row.toggle else right-19
@@ -204,6 +254,13 @@ class DarkList(ttk.Frame):
                     label = label[:-1]
                 label += "…"
             c.create_text(left, y+16, text=label, fill=row.color, font=self.font, anchor="w")
+        bounds = self.thumb()
+        if bounds:
+            active = self.thumb_hover or self.thumb_drag is not None
+            top, bottom = bounds
+            w = 6 if active else 4
+            x2 = width-3
+            rounded(c, x2-w, top+3, x2, bottom-3, w/2, fill="#6A7C94" if active else "#3B4859")
 
 
 class Segmented(tk.Canvas):
