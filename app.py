@@ -10,12 +10,13 @@ from time import perf_counter
 
 import cv2
 
+from bsm.assets import download_all, missing_assets
 from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
-from bsm.poi import POIIndex
+from bsm.poi import FILES, POIIndex
 from bsm.locator import Matcher, SCALES, Tracker
-from bsm.mapdata import MapData, build_maps, read_image
+from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
 class LiveWorker:
@@ -23,6 +24,9 @@ class LiveWorker:
         self.events = SimpleQueue()
         self.selection = SimpleQueue()
         self.stop = Event()
+        self.asset_stop = Event()
+        self.asset_thread = None
+        self.asset_results = SimpleQueue()
         self.region = region
         self.period = 1 / min(15, max(1, hz))
 
@@ -36,32 +40,94 @@ class LiveWorker:
     def status(self, value):
         self.events.put(("status", value))
 
+    def start_asset_download(self):
+        if self.stop.is_set() or (self.asset_thread and self.asset_thread.is_alive()):
+            return False
+        self.asset_stop = Event()
+        self.asset_thread = Thread(target=self.download_assets, args=(self.asset_stop,),
+                                   daemon=True, name="素材下载")
+        self.asset_thread.start()
+        return True
+
+    def cancel_asset_download(self):
+        self.asset_stop.set()
+
+    def download_assets(self, stop_event):
+        try:
+            download_all(lambda *progress: self.events.put(("assets_progress", progress)), stop_event)
+        except Exception:
+            logging.exception("地图素材下载失败")
+            self.asset_results.put("下载失败，请检查网络和文件夹写入权限")
+        else:
+            self.asset_results.put("已取消下载" if stop_event.is_set() else None)
+
+    def assets_finished(self):
+        if self.asset_thread is None or self.asset_thread.is_alive():
+            return False
+        try:
+            error = self.asset_results.get_nowait()
+        except Empty:
+            return False
+        if error:
+            self.events.put(("assets_error", error))
+            return False
+        return True
+
+    def publish_pois(self, regions):
+        points = {}
+        for region in regions:
+            if not (ROOT / "maps" / "poi" / FILES[region]).is_file():
+                continue
+            try:
+                points[region] = POIIndex.load(region)
+            except (OSError, ValueError, KeyError):
+                logging.exception("区域 %s 的点位载入失败", region)
+        self.events.put(("pois", points))
+
     def run(self):
         try:
-            maps = {region: MapData(region) for region in build_maps(status=self.status)}
+            summary = missing_assets()
+            tiles_missing = any(tile["missing"] for tile in summary["tiles"].values())
+            if tiles_missing or summary["poi"]["missing"]:
+                self.events.put(("assets_missing", summary))
+            if tiles_missing:
+                self.status("等待下载地图素材")
+            while not self.stop.is_set():
+                if tiles_missing:
+                    if not self.assets_finished():
+                        self.stop.wait(.1)
+                        continue
+                    self.status("正在生成地图缓存")
+                try:
+                    maps = {region: MapData(region) for region in build_maps(status=self.status)}
+                except (OSError, cv2.error):
+                    if not tiles_missing:
+                        raise
+                    logging.exception("生成地图缓存失败")
+                    self.events.put(("assets_error", "生成地图缓存失败，请检查磁盘空间"))
+                    continue
+                break
+            else:
+                return
             self.events.put(("maps", maps))
+            if tiles_missing:
+                self.events.put(("assets_ready", None))
             if not maps:
                 self.status("未找到地图瓦片")
                 return
-            points = {}
-            for region in maps:
-                try:
-                    points[region] = POIIndex.load(region)
-                except (OSError, ValueError, KeyError):
-                    logging.exception("区域 %s 的点位载入失败", region)
-            self.events.put(("pois", points))
+            self.publish_pois(maps)
             matcher = Matcher(maps)
             capture = Capture()
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    self.track(capture, matcher, executor)
+                    self.track(capture, matcher, executor, maps)
             finally:
                 capture.close()
         except Exception:
             logging.exception("地图工作线程错误")
             self.status("运行错误，请查看日志")
 
-    def track(self, capture, matcher, executor):
+    def track(self, capture, matcher, executor, maps):
         tracker = Tracker(matcher, self.region)
         generation = epoch = 0
         pending = None
@@ -70,6 +136,9 @@ class LiveWorker:
         previous_state = None
         while not self.stop.is_set():
             start = perf_counter()
+            if self.assets_finished():
+                self.events.put(("assets_ready", None))
+                self.publish_pois(maps)
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
@@ -192,7 +261,8 @@ def main():
             pass
         root = tk.Tk()
         root.withdraw()
-        icon = Path(__file__).resolve().parent / "assets" / "app.ico"
+        from bsm.mapdata import RESOURCES
+        icon = RESOURCES / "assets" / "app.ico"
         if icon.exists():
             root.iconbitmap(default=str(icon))
         worker = LiveWorker(float(settings["hz"]),

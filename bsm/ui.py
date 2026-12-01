@@ -4,6 +4,7 @@ import math
 from time import perf_counter
 import tkinter as tk
 from tkinter import ttk
+import webbrowser
 
 from PIL import ImageTk
 
@@ -22,6 +23,7 @@ from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, l
 CHOICES = {"auto": "自动", **REGIONS}
 TRAIL_COLORS = ("#5B4A35", "#7D6440", "#A2814B", "#C9A15A", "#EBC57A")
 TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"))
+ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责声明"
 
 
 class MapWindow:
@@ -48,6 +50,7 @@ class MapWindow:
         self.last_nearby = 0
         self.editing = None
         self.dirty_layers = True
+        self.assets_busy = False
 
         apply_theme(root)
         root.title("蓝原更好的地图 · APbetterMap")
@@ -91,6 +94,8 @@ class MapWindow:
             side="left")
         ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(10, 4),
                   style="Status.TLabel").pack(side="right")
+        self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
+                                 background="#151C28")
 
         body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
@@ -99,6 +104,7 @@ class MapWindow:
         self.build_sidebar()
         self.canvas = tk.Canvas(body, background=BACKGROUND, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
+        self.build_assets_card()
         self.sidebar_edge = tk.Frame(body, width=1, bg=BORDER)
         self.layout_sidebar()
         self.refresh_extras()
@@ -117,7 +123,7 @@ class MapWindow:
         self.menu = tk.Menu(c, tearoff=False, bg=FIELD, fg=TEXT, activebackground="#2F4560",
                             activeforeground=TEXT, relief="flat", borderwidth=1)
         self.menu.add_command(label="在此添加标记", command=self.add_here)
-        c.bind("<Configure>", lambda _: self.request_draw())
+        c.bind("<Configure>", self.resize_canvas)
         c.bind("<MouseWheel>", self.wheel)
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<ButtonRelease-1>", self.release)
@@ -640,12 +646,111 @@ class MapWindow:
 
     def hide_tooltip(self):
         self.canvas.itemconfigure(self.tooltip, state="hidden")
+
+    def build_assets_card(self):
+        card = self.assets_card = tk.Frame(self.canvas, bg=PANEL, highlightbackground=BORDER,
+                                           highlightthickness=1, padx=14, pady=10)
+        self.assets_title = tk.Label(card, bg=PANEL, fg=TEXT, font=("Microsoft YaHei UI", 13, "bold"))
+        self.assets_title.pack(anchor="w")
+        self.assets_copy = tk.Label(card, bg=PANEL, fg=MUTED, justify="left", anchor="w",
+                                    font=("Microsoft YaHei UI", 9))
+        self.assets_copy.pack(fill="x", pady=(4, 8))
+        self.assets_bar = ttk.Progressbar(card, mode="determinate")
+        self.assets_note = tk.Label(card, bg=PANEL, fg=TEXT, anchor="w",
+                                    font=("Microsoft YaHei UI", 9))
+        self.assets_actions = tk.Frame(card, bg=PANEL)
+        self.assets_actions.pack(fill="x")
+        self.assets_download = Pill(self.assets_actions, self.start_assets, "下载素材", kind="primary")
+        self.assets_download.pack(side="left")
+        self.assets_readme = Pill(self.assets_actions, lambda: webbrowser.open(ASSETS_README),
+                                  "打开说明")
+        self.assets_readme.pack(side="left", padx=5)
+        self.assets_cancel = Pill(self.assets_actions, self.cancel_assets, "取消")
+        self.assets_later = Pill(self.assets_actions, card.place_forget, "稍后")
+        card.bind("<Configure>", lambda event: self.assets_copy.configure(
+            wraplength=max(1, event.width - 30)))
+
+    def resize_canvas(self, _):
+        if self.assets_card.winfo_manager():
+            self.place_assets_card()
+        self.request_draw()
+
+    def place_assets_card(self):
+        width = self.canvas.winfo_width()
+        self.assets_card.place(relx=.5, rely=.5, anchor="center", width=min(400, max(230, width-16)))
+
+    def show_assets(self, summary):
+        tiles = any(tile["missing"] for tile in summary["tiles"].values())
+        poi = bool(summary["poi"]["missing"])
+        self.assets_title.configure(text="需要下载地图素材" if tiles else "可下载地图点位")
+        sources = []
+        if tiles:
+            sources.append("底图：B站 Wiki 社区地图，约 60 MB")
+        if poi:
+            sources.append("点位：星原档案室，约 2 MB")
+        self.assets_copy.configure(text="；".join(sources) + "。素材版权归原作者，仅供个人使用，"
+                                        "详见 README 免责声明。" + ("" if tiles else "可先使用底图。"))
+        if not tiles:
+            self.assets_later.pack(side="left")
+            self.assets_offer.pack(side="left")
+        self.place_assets_card()
+
+    def start_assets(self):
+        if self.assets_busy or not self.worker.start_asset_download():
+            return
+        self.assets_busy = True
+        self.assets_download.pack_forget()
+        self.assets_later.pack_forget()
+        self.assets_cancel.update_label("取消")
+        self.assets_cancel.pack(side="left")
+        self.assets_bar.configure(value=0, maximum=1)
+        self.assets_bar.pack(fill="x", before=self.assets_actions)
+        self.assets_note.configure(text="正在准备下载")
+        self.assets_note.pack(fill="x", pady=(3, 6), before=self.assets_actions)
+
+    def cancel_assets(self):
+        self.worker.cancel_asset_download()
+        self.assets_cancel.update_label("正在取消")
+        self.assets_note.configure(text="正在取消下载")
+
+    def asset_progress(self, done, total, label):
+        self.assets_bar.configure(value=done, maximum=max(total, 1))
+        if self.assets_cancel.label == "正在取消":
+            return
+        if done == total:
+            self.assets_cancel.pack_forget()
+        self.assets_note.configure(text=f"已下载 {done}/{total} · {label}" if done < total
+                                   else f"已下载 {done}/{total} · 正在加载地图素材")
+
+    def asset_error(self, message):
+        if not self.assets_busy:
+            return
+        self.assets_busy = False
+        self.assets_bar.pack_forget()
+        self.assets_cancel.pack_forget()
+        self.assets_note.configure(text=message)
+        self.assets_download.update_label("重试")
+        self.assets_download.pack(side="left", before=self.assets_readme)
+        if self.assets_offer.winfo_manager():
+            self.assets_later.pack(side="left")
         self.canvas.itemconfigure(self.tooltip_box, state="hidden")
 
     def poll(self):
         try:
             for event, payload in self.worker.drain():
-                if event == "maps":
+                if event == "assets_missing":
+                    self.show_assets(payload)
+                elif event == "assets_progress":
+                    self.asset_progress(*payload)
+                elif event == "assets_error":
+                    self.asset_error(payload)
+                elif event == "assets_ready":
+                    self.assets_busy = False
+                    self.assets_card.place_forget()
+                    self.assets_offer.pack_forget()
+                    pin.cache_clear()
+                    self.pin_images.clear()
+                elif event == "maps":
                     self.maps = payload
                     self.marker_view = None
                     self.map_cache = None
@@ -831,4 +936,5 @@ class MapWindow:
         except OSError:
             logging.exception("保存设置失败")
         self.worker.stop.set()
+        self.worker.cancel_asset_download()
         self.root.destroy()
