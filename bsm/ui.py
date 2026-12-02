@@ -21,7 +21,8 @@ from .overlay import OverlayWindow, WARNING
 from .poi import Point, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
-from .store import UserStore, overlay_defaults
+from .store import DRAW_COLORS, UserStore, overlay_defaults
+from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
@@ -39,8 +40,17 @@ class MapWindow:
         self.store = UserStore()
         self.hotkey = hotkey
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
+        self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
+        self.draw_mode = None          # None / "pen" / "eraser"：画线模式
+        self.pen_color = DRAW_COLORS[0]
+        self.stroke = None             # 正在画的一笔（地图坐标）
+        self.stroke_items = []         # 正在画的一笔在画布上的临时线
+        self.drawing_items = {}        # 线 id -> (阴影线, 彩色线)
+        self.drawing_undo = []         # 画线撤销栈
+        self.drawings_dirty = True
+        self.pan_origin = None         # 画线模式下右键拖动平移
         self.maps = {}
         self.pois = {}
         self.choice = settings["region"] if settings["region"] in CHOICES else "auto"
@@ -107,6 +117,8 @@ class MapWindow:
         self.topmost_button = Pill(overlay_actions, self.toggle_topmost, "📌 置顶", compact=True)
         self.topmost_button.pack(side="left", padx=(0, 4))
         self.topmost_button.update_label("📌 置顶", self.store.data["main_topmost"])
+        self.draw_button = Pill(overlay_actions, self.toggle_draw_mode, "✏ 画线", compact=True)
+        self.draw_button.pack(side="left", padx=(0, 4))
         self.chip = StatusChip(top)
         fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, overlay_actions,
                  appearance, self.chip)
@@ -197,6 +209,8 @@ class MapWindow:
         c.bind("<Double-Button-1>", self.double)
         c.bind("<B1-Motion>", self.drag)
         c.bind("<Button-3>", self.right_click)
+        c.bind("<B3-Motion>", self.pan_drag)
+        c.bind("<ButtonRelease-3>", lambda _: setattr(self, "pan_origin", None))
         c.bind("<Motion>", self.hover)
         c.bind("<Leave>", lambda _: self.hide_tooltip())
         root.bind("<Control-f>", self.focus_search)
@@ -541,7 +555,9 @@ class MapWindow:
             self.refresh_completion(is_done)
 
     def undo_last(self):
-        """撤销最近一次“标记完成 / 取消完成”（电脑或手机上的操作都算）。"""
+        """撤销最近一次“标记完成 / 取消完成”（电脑或手机上的操作都算）；画线模式下撤销画线。"""
+        if self.draw_mode:
+            return self.undo_drawing()
         if not self.undo_stack:
             self.status.set("没有可以撤销的操作")
             return "break"
@@ -833,10 +849,22 @@ class MapWindow:
 
     def press(self, event):
         self.canvas.focus_set()
+        if self.draw_mode == "pen":
+            self.stroke = [list(self.map_coords(event))]
+            return
+        if self.draw_mode == "eraser":
+            self.erase_at(event)
+            return
         self.drag_origin = (event.x, event.y, *self.center, self.view_zoom())
         self.dragged = False
 
     def drag(self, event):
+        if self.draw_mode == "pen" and self.stroke is not None:
+            self.extend_stroke(event)
+            return
+        if self.draw_mode == "eraser":
+            self.erase_at(event)
+            return
         if self.drag_origin is None:
             return
         x, y, start_x, start_y, zoom = self.drag_origin
@@ -850,6 +878,10 @@ class MapWindow:
         self.request_draw()
 
     def release(self, event):
+        if self.draw_mode:
+            if self.draw_mode == "pen" and self.stroke is not None:
+                self.finish_stroke()
+            return
         if self.drag_origin is not None and not self.dragged:
             point = self.hit(event)
             if point:
@@ -863,12 +895,17 @@ class MapWindow:
 
     def double(self, event):
         self.drag_origin = None
+        if self.draw_mode:
+            return
         point = self.hit(event)
         if point:
             self.select_point(point)
             self.toggle_selected()
 
     def right_click(self, event):
+        if self.draw_mode:  # 画线模式：右键拖动 = 平移地图
+            self.pan_origin = (event.x, event.y, *self.center, self.view_zoom())
+            return
         point = self.hit(event)
         if point:
             self.select_point(point)
@@ -1529,6 +1566,8 @@ class MapWindow:
             c.tag_raise(self.tooltip_box)
             c.tag_raise(self.tooltip)
 
+        if changed_view or self.drawings_dirty:
+            self.draw_drawings(screen)
         self.draw_trail(screen)
         if self.fix and self.fix.region == self.region:
             x, y = screen(self.fix.x, self.fix.y)
@@ -1543,6 +1582,183 @@ class MapWindow:
             c.tag_raise(self.tooltip)
         else:
             c.itemconfigure(self.player, state="hidden")
+
+    # —— 画线（玩家自己的跟跑路线）——
+    def map_coords(self, event):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        zoom = self.view_zoom()
+        return self.clamped(self.center[0]+(event.x-width/2)/zoom, self.center[1]+(event.y-height/2)/zoom)
+
+    def drawings(self, region=None):
+        return self.store.data["drawings"].setdefault(region or self.region, [])
+
+    def toggle_draw_mode(self):
+        if self.draw_mode:
+            self.set_draw_mode(None)
+        else:
+            self.set_draw_mode("pen")
+
+    def set_draw_mode(self, mode):
+        self.draw_mode = mode
+        self.stroke = None
+        self.clear_stroke_preview()
+        self.draw_button.update_label("✏ 画线中" if mode else "✏ 画线", bool(mode))
+        if mode:
+            self.hide_tooltip()
+            self.build_draw_palette()
+            self.draw_palette.place(x=10, y=10)
+            self.draw_palette.lift()
+            self.canvas.configure(cursor="pencil" if mode == "pen" else "X_cursor")
+            self.status.set("画线模式：按住左键拖动画线，右键拖动平移，滚轮缩放；Ctrl+Z 撤销")
+        else:
+            if getattr(self, "draw_palette", None) is not None:
+                self.draw_palette.place_forget()
+            self.canvas.configure(cursor="")
+        self.paint_palette()
+
+    def build_draw_palette(self):
+        if getattr(self, "draw_palette", None) is not None:
+            return
+        bar = self.draw_palette = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
+                                          highlightbackground=C.BORDER, padx=8, pady=6)
+        self.swatches = []
+        for color in DRAW_COLORS:
+            swatch = tk.Canvas(bar, width=26, height=26, bg=C.PANEL, highlightthickness=0, cursor="hand2")
+            swatch.pack(side="left", padx=2)
+            swatch.bind("<Button-1>", lambda _, value=color: self.pick_color(value))
+            self.swatches.append((swatch, color))
+        self.eraser_button = Pill(bar, lambda: self.set_draw_mode("pen" if self.draw_mode == "eraser" else "eraser"),
+                                  "橡皮擦", compact=True, background=C.PANEL)
+        self.eraser_button.pack(side="left", padx=(8, 4))
+        Pill(bar, self.undo_drawing, "↶ 撤销", compact=True, background=C.PANEL).pack(side="left", padx=4)
+        Pill(bar, self.clear_drawings, "清空本图", compact=True, kind="danger", background=C.PANEL).pack(side="left", padx=4)
+        Pill(bar, lambda: self.set_draw_mode(None), "完成", compact=True, kind="primary",
+             background=C.PANEL).pack(side="left", padx=(4, 0))
+
+    def paint_palette(self):
+        for swatch, color in getattr(self, "swatches", ()):
+            swatch.delete("all")
+            selected = color == self.pen_color and self.draw_mode == "pen"
+            if selected:
+                swatch.create_oval(1, 1, 25, 25, outline=C.TEXT, width=2)
+            swatch.create_oval(5, 5, 21, 21, fill=color, outline="#10151F")
+        if getattr(self, "eraser_button", None) is not None:
+            self.eraser_button.update_label("橡皮擦", self.draw_mode == "eraser")
+
+    def pick_color(self, color):
+        self.pen_color = color
+        self.set_draw_mode("pen")
+
+    def pan_drag(self, event):
+        if not self.pan_origin:
+            return
+        x, y, start_x, start_y, zoom = self.pan_origin
+        self.follow = False
+        self.update_follow()
+        self.center = self.clamped(start_x-(event.x-x)/zoom, start_y-(event.y-y)/zoom)
+        self.request_draw()
+
+    def extend_stroke(self, event):
+        point = self.map_coords(event)
+        last = self.stroke[-1]
+        if math.dist(point, last) * self.view_zoom() < 2:
+            return
+        self.stroke.append(list(point))
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        zoom = self.view_zoom()
+        coords = [v for p in self.stroke for v in screen_point(*p, self.center, zoom, width, height)]
+        c = self.canvas
+        if not self.stroke_items:
+            self.stroke_items = [c.create_line(*coords, fill="#10151F", width=7, capstyle="round",
+                                               joinstyle="round"),
+                                 c.create_line(*coords, fill=self.pen_color, width=4, capstyle="round",
+                                               joinstyle="round")]
+        else:
+            for item in self.stroke_items:
+                c.coords(item, *coords)
+
+    def clear_stroke_preview(self):
+        for item in self.stroke_items:
+            self.canvas.delete(item)
+        self.stroke_items = []
+
+    def finish_stroke(self):
+        stroke = new_stroke(self.stroke, self.pen_color, self.view_zoom())
+        self.stroke = None
+        self.clear_stroke_preview()
+        if stroke:
+            self.drawings().append(stroke)
+            self.drawing_undo.append(("add", self.region, stroke))
+            self.drawings_changed()
+
+    def erase_at(self, event):
+        items = self.canvas.find_overlapping(event.x-4, event.y-4, event.x+4, event.y+4)
+        hit = {item for item in items}
+        for stroke_id, (shadow, line) in list(self.drawing_items.items()):
+            if shadow in hit or line in hit:
+                strokes = self.drawings()
+                index = next((i for i, s in enumerate(strokes) if s["id"] == stroke_id), None)
+                if index is not None:
+                    self.drawing_undo.append(("delete", self.region, strokes[index], index))
+                    del strokes[index]
+                    self.drawings_changed()
+                return
+
+    def clear_drawings(self):
+        strokes = self.drawings()
+        if not strokes:
+            return
+        self.drawing_undo.append(("clear", self.region, list(strokes)))
+        strokes.clear()
+        self.drawings_changed()
+        self.status.set("已清空本图的线；Ctrl+Z 可撤销")
+
+    def undo_drawing(self):
+        if not self.drawing_undo:
+            self.status.set("没有可以撤销的画线操作")
+            return "break"
+        action = self.drawing_undo.pop()
+        kind, region = action[0], action[1]
+        strokes = self.drawings(region)
+        if kind == "add":
+            strokes[:] = [s for s in strokes if s["id"] != action[2]["id"]]
+        elif kind == "delete":
+            strokes.insert(min(action[3], len(strokes)), action[2])
+        elif kind == "clear":
+            strokes[:] = action[2] + strokes
+        self.drawings_changed()
+        return "break"
+
+    def drawings_changed(self):
+        self.drawings_dirty = True
+        self.overlay_revision += 1
+        self.schedule_save()
+        self.request_draw()
+
+    def draw_drawings(self, screen):
+        """把本区域的线画到画布上：深色描边 + 彩色主线 + 末端箭头，位于底图之上、点位之下。"""
+        c = self.canvas
+        strokes = {s["id"]: s for s in self.drawings()}
+        for stroke_id in list(self.drawing_items):
+            if stroke_id not in strokes:
+                for item in self.drawing_items.pop(stroke_id):
+                    c.delete(item)
+        for stroke_id, stroke in strokes.items():
+            coords = [v for p in stroke["points"] for v in screen(*p)]
+            if stroke_id not in self.drawing_items:
+                shadow = c.create_line(*coords, fill="#10151F", width=7, capstyle="round", joinstyle="round",
+                                       smooth=True, arrow="last", arrowshape=(14, 16, 7), tags=("drawing",))
+                line = c.create_line(*coords, fill=stroke["color"], width=4, capstyle="round",
+                                     joinstyle="round", smooth=True, arrow="last", arrowshape=(12, 14, 5),
+                                     tags=("drawing",))
+                self.drawing_items[stroke_id] = (shadow, line)
+            else:
+                for item in self.drawing_items[stroke_id]:
+                    c.coords(item, *coords)
+        for shadow, line in self.drawing_items.values():
+            c.tag_raise(shadow, self.map_item)
+            c.tag_raise(line, shadow)
+        self.drawings_dirty = False
 
     def draw_trail(self, screen):
         """轨迹分段画，越旧越暗，像渐隐。"""

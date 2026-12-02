@@ -35,7 +35,9 @@ def defaults():
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False,
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
-            "zooms": {"main": {}, "overlay": {}}}
+            "zooms": {"main": {}, "overlay": {}},
+            # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
+            "drawings": {}}
 
 
 def _number(value):
@@ -61,6 +63,32 @@ def _clean_markers(raw):
             if (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
                     and isinstance(entry.get("name"), str) and _number(entry.get("x")) and _number(entry.get("y"))):
                 kept.append({"id": entry["id"], "name": entry["name"][:60], "x": entry["x"], "y": entry["y"]})
+        result[region] = kept
+    return result
+
+
+DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
+MAX_STROKES, MAX_POINTS = 300, 3000
+
+
+def _clean_drawings(raw):
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for region, strokes in raw.items():
+        if not isinstance(region, str) or not isinstance(strokes, list):
+            continue
+        kept = []
+        for stroke in strokes[:MAX_STROKES]:
+            if not isinstance(stroke, dict) or not isinstance(stroke.get("id"), str) or not stroke["id"]:
+                continue
+            points = [[float(min(8192, max(0, x))), float(min(8192, max(0, y)))]
+                      for x, y in (pt for pt in stroke.get("points", [])[:MAX_POINTS]
+                                   if isinstance(pt, (list, tuple)) and len(pt) == 2
+                                   and _number(pt[0]) and _number(pt[1]))]
+            if len(points) >= 2:
+                color = stroke.get("color") if stroke.get("color") in DRAW_COLORS else DRAW_COLORS[0]
+                kept.append({"id": stroke["id"][:40], "color": color, "points": points})
         result[region] = kept
     return result
 
@@ -102,6 +130,7 @@ def sanitize(raw):
             if type(value) is int and value > 0:
                 target[key] = min(600, max(160, value))
         target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
+    data["drawings"] = _clean_drawings(raw.get("drawings"))
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):
         for view in ("main", "overlay"):
@@ -195,7 +224,8 @@ class UserStore:
     # —— 进度导出 / 导入 ——
     def export_to(self, path):
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
-                   "done": self.data["done"], "markers": self.data["markers"]}
+                   "done": self.data["done"], "markers": self.data["markers"],
+                   "drawings": self.data["drawings"]}
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return sum(map(len, self.data["done"].values())), sum(map(len, self.data["markers"].values()))
 
@@ -221,5 +251,9 @@ class UserStore:
                     self.markers(region).append(entry)
                     existing.add(entry["id"])
                     new_markers += 1
+        for region, strokes in incoming["drawings"].items():  # 画的线按 id 合并
+            current = self.data["drawings"].setdefault(region, [])
+            existing = {stroke["id"] for stroke in current}
+            current.extend(stroke for stroke in strokes if stroke["id"] not in existing)
         self.save()
         return new_done, new_markers
