@@ -45,6 +45,7 @@ class TrackerTest(unittest.TestCase):
         recovered = Fix("xysg", 120, 200, 1.74, .55)
         matcher = Mock()
         matcher.local.side_effect = [None, None, recovered, None, None]
+        matcher.reacquire.return_value = None
         tracker = Tracker(matcher)
         self.assertEqual(tracker.offer_global(anchor, 0), anchor)
         frame = object()
@@ -67,6 +68,29 @@ class TrackerTest(unittest.TestCase):
         self.assertIsNone(tracker.offer_global(far, 1))
         self.assertIsNone(tracker.anchor)
         self.assertEqual(tracker.offer_global(near, 2), near)
+
+    @patch("bsm.locator.minimap_visible", return_value=True)
+    def test_scope_fallback_and_backoff_reset_on_visibility_change(self, _):
+        matcher = Mock()
+        matcher.reacquire.return_value = None
+        tracker = Tracker(matcher)
+        tracker.offer_global(Fix("xysg", 100, 200, 1.74, .8, .2), 0)
+        self.assertIsNone(tracker.step(object(), 2)[0])
+        matcher.reacquire.assert_called_once()
+        self.assertTrue(tracker.search_due(2))
+        self.assertEqual(tracker.search_region, "xysg")
+        tracker.finish_search(None, 2, "xysg")
+        self.assertTrue(tracker.search_due(3))
+        self.assertIsNone(tracker.search_region)
+        tracker.finish_search(None, 3, None)
+        self.assertFalse(tracker.search_due(4))
+        self.assertTrue(tracker.search_due(5))
+        tracker.finish_search(None, 5, None)
+        self.assertFalse(tracker.search_due(8))
+        tracker.step(None, 8)
+        tracker.step(object(), 8.2)
+        self.assertTrue(tracker.search_due(8.2))
+        self.assertEqual(tracker.search_region, "xysg")
 
 
 class LocalizationTest(unittest.TestCase):
@@ -116,6 +140,30 @@ class LocalizationTest(unittest.TestCase):
         hidden = read_image(samples / "0594.png")
         self.assertEqual(tracker.step(hidden, .4)[1], "小地图不可见")
         self.assertIsNone(tracker.anchor)
+
+    def test_reacquires_after_distant_teleport(self):
+        scale = 1.74
+        x, y = 5095, 5013
+        left, top = x - 300, y - 300
+        crop = self.data.original_crop(left, top, x + 300, y + 300)
+        transform = np.float32([[scale, 0, x-left-scale*CENTER[0]],
+                                [0, scale, y-top-scale*CENTER[1]]])
+        frame = cv2.warpAffine(crop, transform, FRAME_SIZE,
+                               flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+        tracker = Tracker(self.matcher)
+        tracker.offer_global(Fix("xysg", 3237, 6129, scale, .8, .2), 0)
+        with patch("bsm.locator.minimap_visible", return_value=True):
+            self.assertIsNone(tracker.step(frame, 1.2)[0])
+        self.assertEqual(tracker.step(None, 1.4)[1], "小地图不可见")
+        with patch("bsm.locator.minimap_visible", return_value=True):
+            self.assertIsNone(tracker.step(frame, 2)[0])
+        self.assertTrue(tracker.search_due(2))
+        scope = tracker.search_region
+        self.assertEqual(scope, "xysg")
+        vote = self.matcher.global_search(frame, (scale,), scope)
+        fix = tracker.finish_search(vote, 2, scope)
+        self.assertIsNotNone(fix)
+        self.assertLessEqual(math.hypot(fix.x-x, fix.y-y), 3)
 
 
 if __name__ == "__main__":

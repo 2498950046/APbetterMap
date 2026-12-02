@@ -125,8 +125,11 @@ class POIIndex:
             return max(gx-x, 0, x-gx-CELL)**2 + max(gy-y, 0, y-gy-CELL)**2
 
         best = []
-        for cell in sorted(self.grid, key=lower_bound):
-            if len(best) == limit and lower_bound(cell) > best[-1][0]:
+        cells = [(lower_bound(cell), order, cell) for order, cell in enumerate(self.grid)]
+        heapq.heapify(cells)
+        while cells:
+            bound, _, cell = heapq.heappop(cells)
+            if len(best) == limit and bound > best[-1][0]:
                 break
             candidates = ((math.hypot(p.x-x, p.y-y)**2, p.id, p) for p in self.grid[cell]
                           if p.id not in done and enabled(p.category, filters))

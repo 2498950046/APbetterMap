@@ -143,6 +143,12 @@ class Matcher:
                 refined.extend(self.peaks(hit.region, 2, scale, tpl, (hit.x, hit.y, 24)))
         return self.best(refined)
 
+    def reacquire(self, frame, last, radius):
+        template = self.template(normalized(frame), last.scale, 2, self.kind)
+        hits = self.peaks(last.region, 2, last.scale, template,
+                          (last.x, last.y, radius), count=2)
+        return self.best(hits)
+
     def local(self, frame, last, radius):
         frame = normalized(frame)
         scale = last.scale
@@ -162,6 +168,8 @@ class Matcher:
 SCALES = (1.70, 1.74, 1.78)
 GLOBAL_SCORE = .52
 GLOBAL_MARGIN = .055
+STRONG_SCORE = .62
+STRONG_MARGIN = .1
 TRACK_SCORE = .47
 MAX_SPEED = 70  # z7 像素/秒
 SEARCH_INTERVAL = 1.0
@@ -192,12 +200,35 @@ class Tracker:
     def __init__(self, matcher, region=None):
         self.matcher = matcher
         self.region = region
+        self.last_fix = None
+        self.visible = None
         self.lose()
 
     def lose(self):
         self.anchor = None
         self.candidate = None
-        self.next_global = -math.inf
+        self.next_global = self.next_local = -math.inf
+        self.global_interval = SEARCH_INTERVAL
+        self.try_last_region = True
+        self.lost_since = None
+
+    @property
+    def search_region(self):
+        if self.region is None and self.try_last_region and self.last_fix:
+            return self.last_fix.region
+        return self.region
+
+    def finish_search(self, vote, captured, region):
+        verifying = (self.candidate is not None
+                     and captured - self.candidate[1] <= GLOBAL_PAIR_AGE)
+        fix = self.offer_global(vote, captured)
+        if not self.anchor and (not self.candidate or verifying):
+            if self.region is None and region is not None:
+                self.try_last_region = False
+            else:
+                self.global_interval = min(4, 2 * self.global_interval)
+                self.next_global = captured + self.global_interval
+        return fix
 
     def offer_global(self, fix, captured):
         if self.anchor:
@@ -206,7 +237,7 @@ class Tracker:
         self.candidate = None
         if not fix or fix.score < GLOBAL_SCORE or fix.margin < GLOBAL_MARGIN:
             return None
-        strong = fix.score >= .62 and fix.margin >= .1
+        strong = fix.score >= STRONG_SCORE and fix.margin >= STRONG_MARGIN
         consistent = False
         if previous:
             old, old_time = previous
@@ -214,6 +245,7 @@ class Tracker:
             consistent = (old.region == fix.region and 0 < dt <= GLOBAL_PAIR_AGE
                           and math.hypot(fix.x-old.x, fix.y-old.y) <= MAX_SPEED*dt+20)
         if strong or consistent:
+            self.last_fix = fix
             self.anchor = fix, captured
             return fix
         self.candidate = fix, captured
@@ -226,8 +258,12 @@ class Tracker:
         return False
 
     def step(self, frame, now):
-        if frame is None or not minimap_visible(frame):
-            self.lose()
+        visible = frame is not None and minimap_visible(frame)
+        if visible != self.visible:
+            if not visible or self.visible is not None:
+                self.lose()
+            self.visible = visible
+        if not visible:
             return None, "小地图不可见", None
         if self.anchor:
             previous, captured = self.anchor
@@ -239,12 +275,27 @@ class Tracker:
                 hit = self.matcher.local(frame, previous, radius)
                 if (hit and hit.score >= TRACK_SCORE
                         and math.hypot(hit.x-previous.x, hit.y-previous.y) <= radius):
+                    self.last_fix = hit
                     self.anchor = hit, now
                     return hit, "已定位", "tracking"
                 if dt <= TRACK_HOLD:
                     return previous, "跟踪中(弱)", "tracking"
-                self.lose()
-                return None, "未定位", "tracking"
             self.lose()
-        return None, "搜索中", None
+            state, mode = "未定位", "tracking"
+        else:
+            state, mode = "搜索中", None
+        if self.last_fix:
+            if self.lost_since is None:
+                self.lost_since = now
+            elapsed = now - self.lost_since
+            if elapsed <= 3 and now >= self.next_local:
+                self.next_local = now + .5
+                hit = self.matcher.reacquire(frame, self.last_fix, 90 + 40 * elapsed)
+                # Require strong single-frame confidence outside the tracking radius.
+                if hit and hit.score >= STRONG_SCORE and hit.margin >= STRONG_MARGIN:
+                    self.last_fix = hit
+                    self.anchor = hit, now
+                    self.candidate = None
+                    return hit, "已定位", "tracking"
+        return None, state, mode
 

@@ -2,11 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import urlopen
+import zipfile
 
 from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
 from .poi import FILES
@@ -166,3 +168,57 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
         new_files += _fetch(path, url, False, stop_event)
         report("点位 · 星原档案室")
     return new_files
+
+
+# —— 从本项目 GitHub 发布页下载素材包（首选；原站逐张抓取只作备用）——
+_BUNDLE_MEMBER = re.compile(
+    r"maps/(?:tiles/(?:xysg|fls)/-?\d{1,2}_-?\d{1,2}\.png(?:\.404)?"
+    r"|poi/tc-\d{6}\.js|poi/icons/[a-z-]{2,32}\.(?:png|svg)|native/tex_minimap_\d{6}\.webp)")
+BUNDLE_LIMIT = 300_000_000  # 素材包大小上限（防止异常响应占满磁盘）
+
+
+def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, opener=urlopen):
+    """下载 GitHub 发布页的 APbetterMap-assets-*.zip 并只解出缺失文件。
+
+    返回新写入的文件数。取消时返回 0；找不到素材包或网络失败时抛出异常，由调用方改用原站备用。
+    """
+    from .update import assets_bundle, latest_release
+    release = release or latest_release(opener=opener)
+    bundle = assets_bundle(release)
+    if bundle is None:
+        raise LookupError("最新发布里没有素材包")
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    archive = root / ".assets-bundle.zip.part"
+    total = bundle["size"] or 0
+    received = 0
+    progress(0, max(total, 1), "正在从 GitHub 下载素材包")
+    try:
+        with opener(bundle["url"], timeout=60) as reply, open(archive, "wb") as output:
+            while not stop_event.is_set():
+                chunk = reply.read(1 << 20)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > BUNDLE_LIMIT:
+                    raise ValueError("素材包大小异常")
+                output.write(chunk)
+                progress(min(received, total or received), max(total, received, 1),
+                         f"GitHub 素材包 · {received / 1e6:.0f}/{(total or received) / 1e6:.0f} MB")
+        if stop_event.is_set():
+            return 0
+        written = 0
+        with zipfile.ZipFile(archive) as bundle_zip:
+            members = [m for m in bundle_zip.infolist() if not m.is_dir()]
+            for member in members:
+                name = member.filename.replace("\\", "/")
+                if not _BUNDLE_MEMBER.fullmatch(name) or member.file_size > 20_000_000:
+                    continue  # 白名单之外的条目（说明文件、异常路径）一律跳过
+                target = root / name[len("maps/"):]
+                if target.is_file():
+                    continue
+                _write(target, bundle_zip.read(member))
+                written += 1
+        return written
+    finally:
+        archive.unlink(missing_ok=True)

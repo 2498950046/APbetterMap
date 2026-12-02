@@ -7,6 +7,18 @@ from .poi import CATEGORIES, FALLBACK
 from .theme import C
 
 ROW_HEIGHT = 32
+SCALE = 1.0  # 界面缩放比例（Windows 显示缩放 150% 时约为 1.5），由 set_scale() 在建界面前设置
+
+
+def set_scale(value):
+    """按系统缩放放大控件的像素尺寸；字体本身已由 Tk 按 DPI 缩放。"""
+    global SCALE, ROW_HEIGHT
+    SCALE = max(1.0, min(float(value), 3.0))
+    ROW_HEIGHT = round(32 * SCALE)
+
+
+def px(value):
+    return value * SCALE
 FONT = ("Microsoft YaHei UI", 9)
 GROUPS = (
     ("传送", None, "teleport-star teleport-simple", "飞空艇"),
@@ -64,8 +76,8 @@ def rounded_coords(x1, y1, x2, y2, r):
 
 class Pill(tk.Canvas):
     def __init__(self, parent, command, text="", compact=False, kind="normal", background=None):
-        super().__init__(parent, background=background or C.PANEL, highlightthickness=0, height=30,
-                         cursor="hand2", takefocus=True)
+        super().__init__(parent, background=background or C.PANEL, highlightthickness=0,
+                         height=round(px(30)), cursor="hand2", takefocus=True)
         self.command = command
         self.kind = kind
         self.font = font.Font(self, font=FONT)
@@ -82,7 +94,7 @@ class Pill(tk.Canvas):
 
     def update_label(self, text, on=False):
         self.label, self.on = text, on
-        self.configure(width=max(28, self.font.measure(text)+(14 if self.compact else 22)))
+        self.configure(width=max(round(px(28)), self.font.measure(text)+round(px(14 if self.compact else 22))))
         self.paint()
 
     def highlight(self, hovered):
@@ -102,9 +114,10 @@ class Pill(tk.Canvas):
             fill, color = (C.DANGER_HOVER if self.hover else C.DANGER), C.DANGER_TEXT
         else:
             fill, color = (C.HOVER if self.hover else C.FIELD), C.TEXT
-        rounded(self, 1, 1, width-1, 29, 10, fill=fill,
+        height = self.winfo_height()
+        rounded(self, 1, 1, width-1, height-1, px(10), fill=fill,
                 outline=C.MUTED if self.focus_get() == self else (C.BORDER if self.kind == "normal" and not self.on else ""))
-        self.create_text(width/2, 15, text=self.label, fill=color, font=self.font)
+        self.create_text(width/2, height/2, text=self.label, fill=color, font=self.font)
 
 
 class DarkList(ttk.Frame):
@@ -159,7 +172,7 @@ class DarkList(ttk.Frame):
         return top, top+size
 
     def on_bar(self, x):
-        return x >= self.canvas.winfo_width()-12 and self.thumb() is not None
+        return x >= self.canvas.winfo_width()-px(12) and self.thumb() is not None
 
     def drag_thumb(self, event):
         if self.thumb_drag is None:
@@ -238,38 +251,40 @@ class DarkList(ttk.Frame):
             row = self.rows[i]
             y = i*ROW_HEIGHT-self.offset
             if i in (self.hover, self.selected):
-                rounded(c, 3, y+1, width-3, y+31, 7, fill=C.SELECTED if i == self.selected else C.HOVER)
-            left, right = 10, width-(15 if scrollable else 9)
+                rounded(c, 3, y+1, width-3, y+ROW_HEIGHT-1, px(7), fill=C.SELECTED if i == self.selected else C.HOVER)
+            mid = y + ROW_HEIGHT/2
+            left, right = px(10), width-px(15 if scrollable else 9)
             if row.toggle is not None:
-                rounded(c, right-26, y+9, right, y+23, 7, fill=C.ON if row.toggle else C.OFF)
-                knob = right-7 if row.toggle else right-19
-                c.create_oval(knob-4, y+12, knob+4, y+20, fill=C.KNOB, outline="")
-                right -= 34
+                rounded(c, right-px(26), mid-px(7), right, mid+px(7), px(7), fill=C.ON if row.toggle else C.OFF)
+                knob = right-px(7) if row.toggle else right-px(19)
+                c.create_oval(knob-px(4), mid-px(4), knob+px(4), mid+px(4), fill=C.KNOB, outline="")
+                right -= px(34)
             if row.suffix:
-                c.create_text(right, y+16, text=row.suffix, fill=C.MUTED, font=self.font, anchor="e")
+                c.create_text(right, mid, text=row.suffix, fill=C.MUTED, font=self.font, anchor="e")
                 right -= self.font.measure(row.suffix)+8
             if row.category:
-                c.create_image(17, y+16, image=self.image_for(row.category, row.done))
-                left = 33
+                c.create_image(px(17), mid, image=self.image_for(row.category, row.done))
+                left = px(33)
             label = row.label
             if self.font.measure(label) > right-left:
                 while label and self.font.measure(label+"…") > right-left:
                     label = label[:-1]
                 label += "…"
-            c.create_text(left, y+16, text=label, fill=row_color(row), font=self.font, anchor="w")
+            c.create_text(left, mid, text=label, fill=row_color(row), font=self.font, anchor="w")
         bounds = self.thumb()
         if bounds:
             active = self.thumb_hover or self.thumb_drag is not None
             top, bottom = bounds
-            w = 6 if active else 4
-            x2 = width-3
+            w = px(6 if active else 4)
+            x2 = width-px(3)
             rounded(c, x2-w, top+3, x2, bottom-3, w/2, fill=C.THUMB_ACTIVE if active else C.THUMB)
 
 
 class Segmented(tk.Canvas):
     """深色分段选择器：区域切换、侧栏页签共用。"""
 
-    def __init__(self, parent, options, command, value=None, height=30, background=None):
+    def __init__(self, parent, options, command, value=None, height=None, background=None):
+        height = height or round(px(30))
         super().__init__(parent, background=background or C.PANEL, highlightthickness=0, height=height,
                          cursor="hand2")
         self.options = list(options)
@@ -279,7 +294,7 @@ class Segmented(tk.Canvas):
         self.h = height
         self.font = font.Font(self, font=FONT)
         self.bold = font.Font(self, font=(FONT[0], FONT[1], "bold"))
-        widths = [self.bold.measure(label) + 26 for _, label in self.options]
+        widths = [self.bold.measure(label) + round(px(26)) for _, label in self.options]
         self.natural = sum(widths) + 6
         self.configure(width=self.natural)
         self.bind("<Configure>", lambda _: self.paint())
@@ -289,7 +304,7 @@ class Segmented(tk.Canvas):
 
     def slots(self):
         width = max(self.winfo_width(), self.natural)
-        weights = [self.bold.measure(label) + 26 for _, label in self.options]
+        weights = [self.bold.measure(label) + round(px(26)) for _, label in self.options]
         scale = (width - 6) / sum(weights)
         x, result = 3, []
         for weight in weights:
@@ -340,7 +355,8 @@ class StatusChip(tk.Canvas):
     COLORS = {"ok": "#65D5A1", "wait": "#EBC57A", "off": "#7B8799"}
 
     def __init__(self, parent):
-        super().__init__(parent, background=C.PANEL, highlightthickness=0, height=30, width=120)
+        super().__init__(parent, background=C.PANEL, highlightthickness=0, height=round(px(30)),
+                         width=round(px(120)))
         self.font = font.Font(self, font=FONT)
         self.text, self.level = "等待地图", "off"
         self.bind("<Configure>", lambda _: self.paint())
@@ -348,7 +364,7 @@ class StatusChip(tk.Canvas):
     def update_state(self, text, level):
         if (text, level) != (self.text, self.level):
             self.text, self.level = text, level
-            self.configure(width=self.font.measure(text) + 40)
+            self.configure(width=self.font.measure(text) + round(px(40)))
             self.paint()
 
     def paint(self):
@@ -357,11 +373,13 @@ class StatusChip(tk.Canvas):
             return
         self.delete("all")
         color = self.COLORS[self.level]
-        rounded(self, 1, 1, width - 1, 29, 11, fill=C.FIELD, outline=C.BORDER)
+        height = self.winfo_height()
+        mid = height / 2
+        rounded(self, 1, 1, width - 1, height - 1, px(11), fill=C.FIELD, outline=C.BORDER)
         if self.level == "ok":
-            self.create_oval(10, 9, 22, 21, fill="", outline=C.OK_RING, width=3)
-        self.create_oval(12, 11, 20, 19, fill=color, outline="")
-        self.create_text(28, 15, text=self.text, fill=C.TEXT, font=self.font, anchor="w")
+            self.create_oval(px(10), mid-px(6), px(22), mid+px(6), fill="", outline=C.OK_RING, width=3)
+        self.create_oval(px(12), mid-px(4), px(20), mid+px(4), fill=color, outline="")
+        self.create_text(px(28), mid, text=self.text, fill=C.TEXT, font=self.font, anchor="w")
 
 
 class SearchField(tk.Frame):

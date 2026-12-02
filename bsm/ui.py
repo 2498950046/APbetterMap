@@ -21,6 +21,7 @@ from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_po
                      viewport_image)
 from .store import UserStore
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
+from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
                       rounded_coords)
 
@@ -41,6 +42,8 @@ class MapWindow:
         self.region = self.choice if self.choice != "auto" else "xysg"
         self.fix = self.heading = self.selected = None
         self.trail = deque(maxlen=35)
+        self.undo_stack = deque(maxlen=30)  # (区域, 点位 id, 改之前是否完成)
+        self.update_events = __import__("queue").SimpleQueue()
         self.center = (SIZE/2, SIZE/2)
         self.drag_origin = self.preview_zoom = None
         self.follow = True
@@ -62,6 +65,7 @@ class MapWindow:
         self.lan_published = 0
 
         set_palette(self.store.data.get("theme", "dark"))
+        widgets.set_scale(float(root.tk.call("tk", "scaling")) / (96 / 72))  # 高分屏按系统缩放放大
         apply_theme(root)
         root.title("蓝原更好的地图 · APbetterMap")
         try:
@@ -116,12 +120,16 @@ class MapWindow:
                                     "手机链接", compact=True, background=C.STATUS)
         ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(10, 4),
                   style="Status.TLabel").pack(side="right")
+        self.update_link = tk.Label(status_bar, bg=C.STATUS, fg=C.ACCENT, cursor="hand2",
+                                    font=("Microsoft YaHei UI", 9, "underline"))
+        self.update_page = None
+        self.update_link.bind("<Button-1>", lambda _: self.update_page and webbrowser.open(self.update_page))
         self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
                                  background=C.STATUS)
 
         body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
-        self.sidebar = ttk.Frame(body, width=290, padding=(8, 8, 8, 6))
+        self.sidebar = ttk.Frame(body, width=round(290 * widgets.SCALE), padding=(8, 8, 8, 6))
         self.sidebar.pack_propagate(False)
         self.build_sidebar()
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
@@ -156,6 +164,8 @@ class MapWindow:
         c.bind("<Motion>", self.hover)
         c.bind("<Leave>", lambda _: self.hide_tooltip())
         root.bind("<Control-f>", self.focus_search)
+        root.bind("<Control-z>", lambda event: None if isinstance(event.widget, (tk.Entry, ttk.Entry))
+                  else self.undo_last())
         root.bind("<KeyPress-f>", self.follow_key)
         root.bind("<KeyPress-h>", self.hide_key)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -234,6 +244,8 @@ class MapWindow:
         self.rename_button = Pill(self.detail_actions, self.rename_marker, "重命名", background=C.FIELD)
         self.delete_button = Pill(self.detail_actions, self.delete_marker, "删除", kind="danger",
                                   background=C.FIELD)
+        self.undo_button = Pill(self.detail_actions, self.undo_last, "↶ 撤销", compact=True,
+                                background=C.FIELD)
         self.show_tab("layers")
 
     def show_tab(self, key):
@@ -248,7 +260,11 @@ class MapWindow:
     def pin_image(self, category, done=False):
         key = category, done
         if key not in self.pin_images:
-            self.pin_images[key] = ImageTk.PhotoImage(pin(*key), master=self.root)
+            image = pin(*key)
+            if widgets.SCALE > 1.05:  # 高分屏下图标同比放大
+                size = round(image.width * widgets.SCALE)
+                image = image.resize((size, size), resample=3)  # 3 = LANCZOS
+            self.pin_images[key] = ImageTk.PhotoImage(image, master=self.root)
         return self.pin_images[key]
 
     def make_list(self, parent):
@@ -397,12 +413,23 @@ class MapWindow:
         self.set_list(self.search_list, results, (p.name for p in results), (p.category for p in results))
 
     def refresh_nearby(self):
-        self.last_nearby = perf_counter()
+        if self.current_tab != "nearby":
+            return
+        now = perf_counter()
+        if now-self.last_nearby < .5 or not self.nearby_tab.winfo_viewable():
+            return
+        self.last_nearby = now
         index = self.pois.get(self.region)
         located = self.fix is not None
         origin = (self.fix.x, self.fix.y) if located else self.center
+        filters, done = self.store.data["filters"], self.done
+        inputs = self.region, index, located, filters, done
+        previous = getattr(self, "nearby_view", None)
+        if previous and inputs == previous[0] and math.dist(origin, previous[1]) <= 8:
+            return
+        self.nearby_view = (self.region, index, located, filters.copy(), done), origin
         self.nearby_label.configure(text="离你最近的未完成点位" if located else "未定位 · 以视图中心计算")
-        hits = index.nearby(*origin, self.store.data["filters"], self.done) if index else []
+        hits = index.nearby(*origin, filters, done) if index else []
         self.set_list(self.nearby_list, [p for p, _, _ in hits],
                       (p.name for p, _, _ in hits),
                       (f"{distance * METERS_PER_PIXEL[self.region]:.0f} 米 · {angle}"
@@ -472,10 +499,33 @@ class MapWindow:
         point = self.selected
         if point and point.category != "自定义标记":
             is_done = self.store.toggle(self.region, point.id)
+            self.undo_stack.append((self.region, point.id, not is_done))
             self.refresh_completion(is_done)
+
+    def undo_last(self):
+        """撤销最近一次“标记完成 / 取消完成”（电脑或手机上的操作都算）。"""
+        if not self.undo_stack:
+            self.status.set("没有可以撤销的操作")
+            return "break"
+        region, point_id, was_done = self.undo_stack.pop()
+        self.store.set_done(region, point_id, was_done)
+        self.store.save()
+        index = self.pois.get(region)
+        name = next((p.name for p in index.points if p.id == point_id), "点位") if index else "点位"
+        self.refresh_completion(False)
+        self.status.set(f"已撤销：{name} → {'已完成' if was_done else '未完成'}")
+        return "break"
+
+    def update_undo_button(self):
+        if self.undo_stack:
+            if not self.undo_button.winfo_manager():
+                self.undo_button.pack(side="right")
+        else:
+            self.undo_button.pack_forget()
 
     def refresh_completion(self, hide_selected):
         self.lan_dirty = True
+        self.update_undo_button()
         self.select_point(None if hide_selected and self.hide_done.get() else self.selected)
         self.rebuild_filters()
         self.refresh_nearby()
@@ -579,6 +629,29 @@ class MapWindow:
             if perf_counter() < deadline:
                 self.root.after(30, guard)
         guard()
+        self.root.after(8000, self.start_update_check)
+
+    def start_update_check(self):
+        def check():
+            from .update import is_newer, latest_release
+            try:
+                release = latest_release()
+            except Exception:  # noqa: BLE001 — 没网或 GitHub 不可用时静默跳过
+                logging.info("检查新版本失败", exc_info=True)
+                return
+            if is_newer(release["tag"]):
+                self.update_events.put(release)
+
+        Thread(target=check, daemon=True, name="检查新版本").start()
+
+    def poll_update(self):
+        try:
+            release = self.update_events.get_nowait()
+        except Exception:  # noqa: BLE001 — 队列为空
+            return
+        self.update_page = release["page"]
+        self.update_link.configure(text=f"🆕 有新版本 {release['tag']}，点此下载")
+        self.update_link.pack(side="right", padx=(0, 6))
 
     def callback_error(self, error_type, error, traceback):
         logging.error("界面错误", exc_info=(error_type, error, traceback))
@@ -607,7 +680,6 @@ class MapWindow:
             self.cancel_marker()
             self.select_point(None)
             self.refresh_extras()
-            self.last_nearby = 0
 
     def recenter(self):
         self.follow = True
@@ -882,7 +954,30 @@ class MapWindow:
                  background=C.PANEL).pack(side="left", padx=(6, 0))
         if not urls and self.lan:
             tk.Label(self.lan_links, text="未找到局域网地址", bg=C.PANEL, fg=C.MUTED).pack(anchor="w")
+        if urls:
+            self.draw_qr(urls[0])
         self.place_lan_card()
+
+    def draw_qr(self, url):
+        """把链接画成二维码（白底黑块，无论深浅主题都便于扫码）。"""
+        from .qr import encode
+        try:
+            matrix = encode(url)
+        except ValueError:
+            return
+        cell, quiet = 4, 4
+        size = (len(matrix) + quiet * 2) * cell
+        row = tk.Frame(self.lan_links, bg=C.PANEL)
+        row.pack(fill="x", pady=(6, 0))
+        canvas = tk.Canvas(row, width=size, height=size, bg="#FFFFFF", highlightthickness=0)
+        canvas.pack(side="left")
+        for r, line in enumerate(matrix):
+            for c, dark in enumerate(line):
+                if dark:
+                    x, y = (c + quiet) * cell, (r + quiet) * cell
+                    canvas.create_rectangle(x, y, x + cell, y + cell, fill="#000000", width=0)
+        tk.Label(row, text="用手机相机或微信\n扫一扫打开", bg=C.PANEL, fg=C.MUTED,
+                 justify="left").pack(side="left", padx=12)
 
     def poll_lan(self, now):
         if self.lan_start is not None and self.lan_start.done():
@@ -945,7 +1040,9 @@ class MapWindow:
                 region, point_id, done = self.lan.next_action()
             except Empty:
                 break
-            changed |= self.store.set_done(region, point_id, done)
+            if self.store.set_done(region, point_id, done):
+                self.undo_stack.append((region, point_id, not done))
+                changed = True
         if changed:
             self.schedule_save()
             self.refresh_completion(self.selected is not None and self.selected.id in self.done)
@@ -1014,6 +1111,12 @@ class MapWindow:
             for event, payload in self.worker.drain():
                 if event == "assets_missing":
                     self.show_assets(payload)
+                    if self.maps:
+                        # Local maps remain usable while the download is offered.
+                        self.assets_later.pack(side="left")
+                        tiles_missing = any(tile["missing"] for tile in payload["tiles"].values())
+                        self.assets_offer.update_label("下载地图素材" if tiles_missing else "下载点位")
+                        self.assets_offer.pack(side="left")
                 elif event == "assets_progress":
                     self.asset_progress(*payload)
                 elif event == "assets_error":
@@ -1022,27 +1125,38 @@ class MapWindow:
                     self.assets_busy = False
                     self.assets_card.place_forget()
                     self.assets_offer.pack_forget()
+                    self.assets_bar.pack_forget()
+                    self.assets_note.pack_forget()
+                    self.assets_cancel.pack_forget()
+                    self.assets_download.pack(side="left", before=self.assets_readme)
                     pin.cache_clear()
                     if self.lan:
                         self.lan.refresh_icons()
                     self.pin_images.clear()
+                    self.dirty_layers = True
+                    self.request_draw()
                 elif event == "maps":
                     self.maps = payload
                     self.marker_view = None
                     self.map_cache = None
                     if self.choice == "auto" and self.region not in self.maps and self.maps:
                         self.set_region(next(iter(self.maps)))
+                    self.request_draw()
                 elif event == "pois":
                     self.pois = payload
                     self.refresh_extras()
-                    self.last_nearby = 0
                     self.dirty_layers = True
+                    self.request_draw()
                 elif event == "status":
                     self.status.set(payload)
                 elif event == "frame":
                     generation, fix, state, elapsed, fps, heading = payload
                     if generation != self.generation:
                         continue
+                    old_position = (self.fix.region, self.fix.x, self.fix.y) if self.fix else None
+                    new_position = (fix.region, fix.x, fix.y) if fix else None
+                    if old_position != new_position or self.heading != heading:
+                        self.request_draw()
                     if fix:
                         previous = self.fix
                         self.set_region(fix.region)
@@ -1053,10 +1167,10 @@ class MapWindow:
                             self.preview_zoom = None
                         if state == "已定位" and (not self.trail or self.trail[-1] != (fix.x, fix.y)):
                             self.trail.append((fix.x, fix.y))
+                            self.request_draw()
                     elif self.fix:
                         self.preview_zoom = self.zoom
                         self.trail.clear()
-                        self.last_nearby = 0
                     self.fix, self.heading = fix, heading
                     if fix and self.follow:
                         self.preview_zoom = None
@@ -1067,17 +1181,25 @@ class MapWindow:
                     self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
             self.poll_lan(now)
-            if now-self.last_nearby >= .5:
+            self.poll_update()
+            if self.current_tab == "nearby":
                 self.refresh_nearby()
             if self.fix and self.follow:
                 dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
-                fraction = 1 if math.hypot(dx, dy)*self.view_zoom() < .8 else .33
-                self.center = self.center[0]+dx*fraction, self.center[1]+dy*fraction
-            self.request_draw()
+                if dx or dy:
+                    if math.hypot(dx, dy)*self.view_zoom() < .8:
+                        self.center = self.fix.x, self.fix.y
+                    else:
+                        self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
+                    self.request_draw()
+            if getattr(self, "draw_deferred", False) and self.root.state() != "iconic":
+                self.request_draw()
         finally:
             self.root.after(40, self.poll)
 
     def request_draw(self):
+        if getattr(self, "draw_deferred", False) and self.root.state() == "iconic":
+            return
         if not self.draw_pending:
             self.draw_pending = True
             self.root.after_idle(self.draw)
@@ -1110,6 +1232,10 @@ class MapWindow:
 
     def draw(self):
         self.draw_pending = False
+        # Keep the invalidation pending until the window can paint again.
+        self.draw_deferred = self.root.state() == "iconic"
+        if self.draw_deferred:
+            return
         c = self.canvas
         width, height = c.winfo_width(), c.winfo_height()
         if min(width, height) <= 1:

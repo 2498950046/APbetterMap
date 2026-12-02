@@ -1,4 +1,4 @@
-﻿"""蓝原更好的地图（APbetterMap）入口。"""
+"""蓝原更好的地图（APbetterMap）入口。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -10,7 +10,7 @@ from time import perf_counter
 
 import cv2
 
-from bsm.assets import download_all, missing_assets
+from bsm.assets import download_all, download_bundle, missing_assets
 from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
@@ -53,8 +53,17 @@ class LiveWorker:
         self.asset_stop.set()
 
     def download_assets(self, stop_event):
+        report = lambda *progress: self.events.put(("assets_progress", progress))  # noqa: E731
         try:
-            download_all(lambda *progress: self.events.put(("assets_progress", progress)), stop_event)
+            try:
+                # 首选本项目 GitHub 发布页的素材包：一次下载，不给原站逐张抓取增加负担。
+                download_bundle(report, stop_event)
+            except Exception:  # noqa: BLE001 — 素材包不可用时再回退到原站
+                if stop_event.is_set():
+                    raise
+                logging.warning("GitHub 素材包不可用，改从原站下载", exc_info=True)
+            if not stop_event.is_set():
+                download_all(report, stop_event)  # 只会补齐仍缺的文件；素材包齐全时这里几乎不发请求
         except Exception:
             logging.exception("地图素材下载失败")
             self.asset_results.put("下载失败，请检查网络和文件夹写入权限")
@@ -84,61 +93,69 @@ class LiveWorker:
                 logging.exception("区域 %s 的点位载入失败", region)
         self.events.put(("pois", points))
 
+    def load_maps(self):
+        maps = {region: MapData(region) for region in build_maps(status=self.status)}
+        self.events.put(("maps", maps))
+        self.publish_pois(maps)
+        return maps
+
+    def refresh_assets(self):
+        try:
+            maps = self.load_maps()
+        except (OSError, cv2.error):
+            logging.exception("生成地图缓存失败")
+            self.events.put(("assets_error", "生成地图缓存失败，请检查磁盘空间"))
+            return None
+        self.events.put(("assets_ready", None))
+        summary = missing_assets()
+        if any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]:
+            self.events.put(("assets_missing", summary))
+        return maps
+
     def run(self):
         try:
             summary = missing_assets()
-            tiles_missing = any(tile["missing"] for tile in summary["tiles"].values())
-            if tiles_missing or summary["poi"]["missing"]:
+            missing = any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]
+            # Cache building already discovers usable regions independently,
+            # including native maps and regions with partial tile coverage.
+            maps = self.load_maps()
+            if missing:
                 self.events.put(("assets_missing", summary))
-            if tiles_missing:
+            if not maps and missing:
                 self.status("等待下载地图素材")
-            while not self.stop.is_set():
-                if tiles_missing:
-                    if not self.assets_finished():
-                        self.stop.wait(.1)
-                        continue
-                    self.status("正在生成地图缓存")
-                try:
-                    maps = {region: MapData(region) for region in build_maps(status=self.status)}
-                except (OSError, cv2.error):
-                    if not tiles_missing:
-                        raise
-                    logging.exception("生成地图缓存失败")
-                    self.events.put(("assets_error", "生成地图缓存失败，请检查磁盘空间"))
-                    continue
-                break
-            else:
+                while not maps and not self.stop.wait(.1):
+                    if self.assets_finished():
+                        maps = self.refresh_assets() or {}
+            if self.stop.is_set():
                 return
-            self.events.put(("maps", maps))
-            if tiles_missing:
-                self.events.put(("assets_ready", None))
             if not maps:
                 self.status("未找到地图瓦片")
                 return
-            self.publish_pois(maps)
             matcher = Matcher(maps)
             capture = Capture()
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    self.track(capture, matcher, executor, maps)
+                    self.track(capture, matcher, executor)
             finally:
                 capture.close()
         except Exception:
             logging.exception("地图工作线程错误")
             self.status("运行错误，请查看日志")
 
-    def track(self, capture, matcher, executor, maps):
+    def track(self, capture, matcher, executor):
         tracker = Tracker(matcher, self.region)
         generation = epoch = 0
         pending = None
-        submitted = -float("inf")
         last_time = None
         previous_state = None
         while not self.stop.is_set():
             start = perf_counter()
             if self.assets_finished():
-                self.events.put(("assets_ready", None))
-                self.publish_pois(maps)
+                refreshed = self.refresh_assets()
+                if refreshed:
+                    matcher = Matcher(refreshed)
+                    tracker = Tracker(matcher, tracker.region)
+                    epoch += 1
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
@@ -159,24 +176,29 @@ class LiveWorker:
                 if previous_state != "抓屏失败":
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
+            was_visible = tracker.visible
+            fix, state, _ = tracker.step(frame, start)
+            if tracker.visible != was_visible or (pending and fix):
+                epoch += 1
             if pending and pending[0].done():
-                future, request_epoch, sample_time = pending
+                future, request_epoch, sample_time, scope = pending
                 try:
                     vote, elapsed = future.result()
                     logging.debug("全图搜索 %.1f 毫秒", elapsed)
                     if request_epoch == epoch and start-sample_time <= 1.2:
-                        tracker.offer_global(vote, sample_time)
+                        acquired = tracker.finish_search(vote, sample_time, scope)
+                        if acquired:
+                            # The vote belongs to an older frame. Track forward
+                            # before pairing its position with the current heading.
+                            fix, state, _ = tracker.step(frame, start)
                 except Exception:
                     logging.exception("全图搜索失败")
                 pending = None
-            fix, state, _ = tracker.step(frame, start)
             state = capture_state or state
             capture.report(state, start)
-            if state in ("小地图不可见", "未找到游戏", "抓屏失败"):
-                epoch += 1
-            elif not fix and pending is None and start-submitted >= 1:
-                pending = (executor.submit(timed_search, matcher, frame, tracker.region), epoch, start)
-                submitted = start
+            if tracker.visible and not fix and pending is None and tracker.search_due(start):
+                scope = tracker.search_region
+                pending = executor.submit(timed_search, matcher, frame, scope), epoch, start, scope
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
             elapsed = (perf_counter()-start)*1000
@@ -187,7 +209,8 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
-            self.stop.wait(max(0, self.period - (perf_counter()-start)))
+            period = 1 if capture_state == "未找到游戏" else self.period
+            self.stop.wait(max(0, period - (perf_counter()-start)))
 
 
 def timed_search(matcher, frame, region):
@@ -209,8 +232,9 @@ def replay(folder, matcher, region=None):
         tracking_ms = (perf_counter()-start)*1000 if mode else None
         global_ms = None
         if not fix and state != "小地图不可见" and tracker.search_due(now):
-            vote, global_ms = timed_search(matcher, frame, region)
-            fix = tracker.offer_global(vote, now)
+            scope = tracker.search_region
+            vote, global_ms = timed_search(matcher, frame, scope)
+            fix = tracker.finish_search(vote, now, scope)
             if fix:
                 state = "已定位"
         yield path, now, fix, state, tracking_ms, global_ms
