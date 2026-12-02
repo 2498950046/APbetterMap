@@ -19,7 +19,8 @@ class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
         self.path = Path(path)
         self.data = {"done": {}, "markers": {}, "filters": {},
-                     "collapsed": False, "hide_done": False, "theme": "dark"}
+                     "collapsed": False, "hide_done": False, "theme": "dark",
+                     "lan": {"enabled": False, "port": 8765}}
         if self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
         self.data.pop("eggs", None)  # 记录蛋功能已移除，清掉旧数据
@@ -43,11 +44,21 @@ class UserStore:
         return set(self.data["done"].get(region, ()))
 
     def toggle(self, region, point_id):
-        ids = self.done(region)
-        ids.symmetric_difference_update((point_id,))
-        self.data["done"][region] = sorted(ids)
+        done = point_id not in self.done(region)
+        self.set_done(region, point_id, done)
         self.save()
-        return point_id in ids
+        return done
+
+    def set_done(self, region, point_id, done):
+        ids = self.done(region)
+        if (point_id in ids) == done:
+            return False
+        if done:
+            ids.add(point_id)
+        else:
+            ids.remove(point_id)
+        self.data["done"][region] = sorted(ids)
+        return True
 
     def markers(self, region):
         return self.data["markers"].setdefault(region, [])

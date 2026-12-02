@@ -233,6 +233,11 @@ def selftest(folder):
         print(f"定位 {locked}/{total} ({locked/total:.1%})")
 
 
+def make_lan(maps_getter):
+    from bsm.lan import LanServer
+    return LanServer(maps_getter)
+
+
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
@@ -267,7 +272,7 @@ def main():
             root.iconbitmap(default=str(icon))
         worker = LiveWorker(float(settings["hz"]),
                             None if settings["region"] == "auto" else settings["region"])
-        window = MapWindow(root, settings, worker)
+        window = MapWindow(root, settings, worker, make_lan)
         window.show(previous)
         Thread(target=worker.run, daemon=True, name="地图定位").start()
         root.mainloop()

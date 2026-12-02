@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>蓝原更好的地图</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --panel:#f6f8fc; --field:#e8edf5; --map:#dce3ed; --text:#182437;
+  --muted:#4f5c6e; --border:#c9d3e1; --accent:#885a13; --shadow:#1620312b;
+}
+@media (prefers-color-scheme:dark) {
+  :root:not([data-theme=light]) {
+    --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
+    --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+  }
+}
+:root[data-theme=light] { color-scheme:light }
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
+  --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+}
+* { box-sizing:border-box }
+body { margin:0; overflow:hidden; background:var(--map); color:var(--text);
+  font:14px system-ui,"Microsoft YaHei",sans-serif }
+canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:grab }
+canvas:active { cursor:grabbing }
+header, section, #offline { background:var(--panel); border:1px solid var(--border);
+  border-radius:16px; box-shadow:0 5px 20px var(--shadow) }
+header { position:fixed; top:max(10px,env(safe-area-inset-top));
+  left:max(10px,env(safe-area-inset-left)); right:max(10px,env(safe-area-inset-right));
+  display:flex; align-items:center; gap:6px; padding:6px 7px 6px 12px }
+header strong { margin-right:auto }
+header button { flex-shrink:0 }
+#status { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis;
+  white-space:nowrap; background:var(--field); border-radius:20px; padding:5px 7px }
+#status::before { content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
+  border-radius:50%; background:#7b8799 }
+#status[data-level=ok]::before { background:#65d5a1 }
+#status[data-level=wait]::before { background:#ebc57a }
+button { min-height:42px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
+  background:var(--field); color:var(--text); font:inherit; cursor:pointer }
+button[aria-pressed=true], #done { color:var(--accent); font-weight:650 }
+button:disabled { opacity:.65; cursor:wait }
+#offline { position:fixed; top:calc(max(10px,env(safe-area-inset-top)) + 66px);
+  left:50%; transform:translateX(-50%); padding:8px 14px; white-space:nowrap }
+section { position:fixed; bottom:max(10px,env(safe-area-inset-bottom)); left:50%;
+  transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px; }
+.detail { display:flex; align-items:center; gap:10px; margin-bottom:8px }
+.detail img { width:32px; height:32px }
+.detail div { flex:1; min-width:0 }
+h1 { font-size:16px; margin:0; overflow-wrap:anywhere }
+p { margin:4px 0 0; color:var(--muted) }
+#done { width:100% }
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="地图"></canvas>
+<header>
+  <strong id="region">地图</strong>
+  <span id="status" role="status">正在连接</span>
+  <button id="follow" aria-pressed="true">跟随</button>
+  <button id="theme" aria-label="切换主题">◐</button>
+</header>
+<div id="offline" role="status" hidden>连接已断开</div>
+<section id="sheet" aria-label="点位详情" hidden>
+  <div class="detail">
+    <img id="pin" alt="">
+    <div><h1 id="name"></h1><p id="details"></p></div>
+    <button id="close" aria-label="关闭详情">✕</button>
+  </div>
+  <button id="done">标记完成</button>
+  <p id="actionStatus" role="status" hidden></p>
+</section>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const SIZE = 8192, LANDMARKS = new Set(["boss", "teleport-star", "custom"]);
+const tiles = new Map(), icons = new Map(), pointers = new Map();
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+let width = 1, height = 1, dpr = 1, zoom = .05, cx = SIZE / 2, cy = SIZE / 2;
+let state = {}, player = null, following = true, firstFix = true, needsDraw = true;
+let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
+let moving = false, tap = null, pendingAction = null;
+let stream, retry = 500, poiRequest = 0, poiVersion = -1;
+
+// The initial response installs a same-origin cookie for all subsequent requests.
+if (location.search) history.replaceState(null, "", location.pathname);
+try {
+  const savedTheme = localStorage.getItem("theme");
+  if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
+} catch {}
+$("theme").onclick = () => {
+  const root = document.documentElement;
+  const current = root.dataset.theme || (systemTheme.matches ? "dark" : "light");
+  root.dataset.theme = current === "dark" ? "light" : "dark";
+  try { localStorage.setItem("theme", root.dataset.theme); } catch {}
+};
+
+function screen(x, y) {
+  return [(x - cx) * zoom + width / 2, (y - cy) * zoom + height / 2];
+}
+function minZoom() { return Math.min(.08, width / SIZE, height / SIZE); }
+function center(x, y) {
+  cx = Math.max(0, Math.min(SIZE, x));
+  cy = Math.max(0, Math.min(SIZE, y));
+}
+function follow(value) {
+  following = value;
+  $("follow").setAttribute("aria-pressed", String(value));
+  if (value) {
+    center(state.fix ? state.x : SIZE / 2, state.fix ? state.y : SIZE / 2);
+    if (state.fix && zoom < .35) zoom = .55;
+  }
+  needsDraw = true;
+}
+$("follow").onclick = () => follow(!following);
+function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
+  const next = Math.max(minZoom(), Math.min(5, zoom * scale));
+  center(cx + (oldX - width / 2) / zoom - (x - width / 2) / next,
+         cy + (oldY - height / 2) / zoom - (y - height / 2) / next);
+  zoom = next;
+  follow(false);
+}
+
+function useState(next) {
+  if (!next.region) return;
+  const regionChanged = next.region !== state.region;
+  if (regionChanged) {
+    center(SIZE / 2, SIZE / 2);
+    zoom = minZoom();
+    firstFix = true;
+    selected = null;
+    pois = [];
+    categories = {};
+    poiVersion = -1;
+  }
+  const now = performance.now();
+  const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
+  player = next.fix ? {
+    x:next.x, y:next.y, heading:next.heading, now,
+    from:previous || {x:next.x, y:next.y, heading:next.heading}
+  } : null;
+  state = next;
+  if (firstFix && state.fix) {
+    if (following) follow(true);
+    firstFix = false;
+  }
+  $("region").textContent = state.region_name;
+  $("status").textContent = state.state;
+  $("status").dataset.level = state.state === "已定位" ? "ok" :
+    /^(搜索中|跟踪中)/.test(state.state) ? "wait" : "off";
+  if (regionChanged) loadPois();
+  updateSheet();
+  needsDraw = true;
+}
+function markerAt(now) {
+  const step = Math.min(1, Math.max(0, (now - player.now) / 200));
+  const {x,y,heading} = player.from;
+  const turn = heading == null || player.heading == null ? 0 :
+    ((player.heading - heading + 540) % 360 - 180) * (1 - step);
+  return {x:x + (player.x - x) * step, y:y + (player.y - y) * step,
+          heading:player.heading == null ? null : player.heading - turn};
+}
+
+function connect() {
+  stream = new EventSource("/events");
+  stream.onopen = () => {
+    retry = 500;
+    poiVersion = -1;
+    $("offline").hidden = true;
+  };
+  stream.addEventListener("state", event => useState(JSON.parse(event.data)));
+  stream.addEventListener("pois", event => {
+    if (Number(event.data) !== poiVersion) loadPois();
+    $("offline").hidden = true;
+  });
+  stream.onerror = () => {
+    stream.close();
+    $("offline").hidden = false;
+    setTimeout(connect, retry);
+    retry = Math.min(8000, retry * 2);
+  };
+}
+
+async function loadPois() {
+  const region = state.region;
+  if (!region) return;
+  const request = ++poiRequest;
+  try {
+    const response = await fetch("/api/pois?region=" + encodeURIComponent(region),
+                                 {signal:AbortSignal.timeout?.(5000)});
+    if (!response.ok) throw Error(response.status);
+    const payload = await response.json();
+    if (request !== poiRequest || region !== state.region) return;
+    poiVersion = payload.version;
+    pois = payload.points;
+    categories = payload.categories;
+    if (selected && !pois.some(p => p.id === selected)) selected = null;
+    updateSheet();
+    needsDraw = true;
+  } catch {
+    if (request === poiRequest && stream.readyState === EventSource.OPEN) setTimeout(() => {
+      if (request === poiRequest) loadPois();
+    }, 1500);
+  }
+}
+function iconPath(p) {
+  return "/icons/" + (p.done ? "done" : categories[p.category].icon) + ".png?v=" + state.icons;
+}
+function updateSheet() {
+  const point = selected && pois.find(p => p.id === selected);
+  $("sheet").hidden = !point;
+  if (!point) return;
+  const path = iconPath(point);
+  if ($("pin").getAttribute("src") !== path) $("pin").src = path;
+  $("name").textContent = point.name;
+  const distance = state.fix && state.m_per_px ?
+    Math.round(Math.hypot(point.x - state.x, point.y - state.y) * state.m_per_px) : null;
+  $("details").textContent = point.category + (distance == null ? "" : " · " + distance + " 米");
+  $("done").hidden = categories[point.category].group === "custom";
+  $("done").textContent = point.done ? "取消完成" : "标记完成";
+  $("done").disabled = pendingAction !== null;
+}
+function select(id) {
+  selected = id;
+  $("actionStatus").hidden = true;
+  updateSheet();
+  needsDraw = true;
+}
+$("close").onclick = () => select(null);
+$("done").onclick = async () => {
+  const point = pois.find(p => p.id === selected);
+  if (!point || pendingAction) return;
+  const action = {region:state.region, id:point.id, done:!point.done};
+  pendingAction = action;
+  $("actionStatus").hidden = true;
+  updateSheet();
+  try {
+    const response = await fetch("/api/done", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(action),
+      signal:AbortSignal.timeout?.(5000)
+    });
+    if (response.status !== 202) throw Error(response.status);
+    // An accepted action is applied in the next PC UI poll, then sent by SSE.
+    for (let i = 0; i < 3 && state.region === action.region; i++) {
+      const current = pois.find(p => p.id === action.id);
+      if (!current || current.done === action.done) break;
+      await new Promise(resolve => setTimeout(resolve, 250 * (i + 1)));
+      await loadPois();
+    }
+    const current = pois.find(p => p.id === action.id);
+    if (state.region === action.region && current && current.done !== action.done) throw Error();
+  } catch {
+    if (state.region === action.region && selected === action.id) {
+      $("actionStatus").textContent = "未能同步完成状态，请重试";
+      $("actionStatus").hidden = false;
+    }
+  } finally {
+    pendingAction = null;
+    updateSheet();
+  }
+};
+
+function tileLayer(level) {
+  const side = 256 << level, count = SIZE / side, span = side * zoom;
+  const [left, top] = screen(0, 0);
+  const firstX = Math.max(0, Math.floor(-left / span));
+  const firstY = Math.max(0, Math.floor(-top / span));
+  const lastX = Math.min(count - 1, Math.floor((width - left) / span));
+  const lastY = Math.min(count - 1, Math.floor((height - top) / span));
+  for (let y = firstY; y <= lastY; y++) for (let x = firstX; x <= lastX; x++) {
+    const url = "/tiles/" + state.region + "/" + level + "/" + x + "_" + y + ".jpg?v=" + state.tiles;
+    const tile = tiles.get(url);
+    if (!tile || (tile.retry && tile.retry <= performance.now())) {
+      neededTiles.push(url);
+    } else if (tile.image) {
+      const x1 = Math.round(left + x * span), y1 = Math.round(top + y * span);
+      ctx.drawImage(tile.image, x1, y1, Math.round(left + (x + 1) * span) - x1,
+                    Math.round(top + (y + 1) * span) - y1);
+      tiles.delete(url);
+      tiles.set(url, tile);
+    } else if (tile.missing && level === 0) {
+      ctx.clearRect(Math.round(left + x * span), Math.round(top + y * span),
+        Math.round(left + (x + 1) * span) - Math.round(left + x * span),
+        Math.round(top + (y + 1) * span) - Math.round(top + y * span));
+    }
+  }
+}
+async function loadTile(url) {
+  const tile = {};
+  tiles.set(url, tile);
+  tileLoads++;
+  try {
+    const response = await fetch(url, {signal:AbortSignal.timeout?.(7000)});
+    if (response.status === 204) {
+      tile.missing = true;
+    } else {
+      if (!response.ok) throw Error(response.status);
+      const image = new Image(), src = URL.createObjectURL(await response.blob());
+      try {
+        image.src = src;
+        await image.decode();
+        tile.image = image;
+      } finally {
+        URL.revokeObjectURL(src);
+      }
+    }
+  } catch {
+    tile.retry = performance.now() + 3000;
+    setTimeout(() => { needsDraw = true; }, 3050);
+  } finally {
+    tileLoads--;
+    while (tiles.size > 128) tiles.delete(tiles.keys().next().value);
+    needsDraw = true;
+  }
+}
+function drawPins() {
+  const cells = new Set(), [left, top] = screen(0, 0);
+  const spacing = zoom < .25 ? 28 : 23;
+  hits = [];
+  function draw(p) {
+    const meta = categories[p.category];
+    if (zoom < .25 && p.id !== selected && !LANDMARKS.has(meta.group)) return;
+    const gx = p.x * zoom, gy = p.y * zoom;
+    const x = gx + left, y = gy + top;
+    const cell = Math.floor(gx / spacing) + ":" + Math.floor(gy / spacing);
+    if (cells.has(cell)) return;
+    cells.add(cell);
+    if (x < -14 || y < -14 || x > width + 14 || y > height + 14) return;
+    const path = iconPath(p);
+    if (!icons.has(path)) {
+      const image = new Image();
+      image.onload = () => { needsDraw = true; };
+      image.src = path;
+      icons.set(path, image);
+    }
+    const image = icons.get(path);
+    if (image.naturalWidth) ctx.drawImage(image, x - 11, y - 11, 22, 22);
+    else {
+      ctx.fillStyle = p.done ? "#525a67" : meta.color;
+      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.fill();
+    }
+    if (p.id === selected) {
+      ctx.strokeStyle = "#ebc57a";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.stroke();
+    }
+    hits.push({x,y,id:p.id});
+  }
+  const point = selected && pois.find(p => p.id === selected);
+  if (point) draw(point);
+  for (const p of pois) {
+    if (p !== point) draw(p);
+    if (hits.length >= 400) break;
+  }
+}
+function drawPlayer(marker) {
+  const trail = state.trail || [];
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = "round";
+  for (let i = 1; i < trail.length; i++) {
+    const end = i === trail.length - 1 && marker ? [marker.x, marker.y] : trail[i];
+    ctx.strokeStyle = "rgba(235,197,122," + i / trail.length + ")";
+    ctx.beginPath(); ctx.moveTo(...screen(...trail[i-1])); ctx.lineTo(...screen(...end)); ctx.stroke();
+  }
+  if (!marker) return;
+  ctx.save();
+  ctx.translate(...screen(marker.x, marker.y));
+  ctx.fillStyle = "#f2c46d"; ctx.strokeStyle = "#fff6e0"; ctx.lineWidth = 2;
+  ctx.shadowColor = "#372514"; ctx.shadowBlur = 5;
+  ctx.beginPath();
+  if (marker.heading == null) ctx.arc(0, 0, 7, 0, Math.PI * 2);
+  else {
+    ctx.rotate(marker.heading * Math.PI / 180);
+    ctx.moveTo(0, -15); ctx.lineTo(10, 10); ctx.lineTo(0, 5); ctx.lineTo(-10, 10); ctx.closePath();
+  }
+  ctx.fill(); ctx.stroke(); ctx.restore();
+}
+function frame(now) {
+  const ratio = window.devicePixelRatio || 1;
+  if (width !== canvas.clientWidth || height !== canvas.clientHeight || dpr !== ratio) {
+    const overview = zoom === minZoom();
+    width = canvas.clientWidth; height = canvas.clientHeight; dpr = ratio;
+    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+    if (overview) zoom = minZoom();
+    needsDraw = true;
+  }
+  if (needsDraw || (player && now <= player.now + 225)) {
+    needsDraw = false;
+    const marker = player && markerAt(now);
+    if (following && marker) center(marker.x, marker.y);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    neededTiles = [];
+    if (state.map_ready) {
+      const level = Math.max(0, Math.min(5, Math.floor(Math.log2(1 / (zoom * dpr)))));
+      const coarse = Math.min(5, level + 2);
+      tileLayer(coarse);
+      if (coarse !== level) tileLayer(level);
+      for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
+    }
+    drawPins();
+    drawPlayer(marker);
+  }
+  requestAnimationFrame(frame);
+}
+
+function pointer(event) { return {x:event.clientX, y:event.clientY}; }
+function pair(a, b) {
+  return {x:(a.x + b.x) / 2, y:(a.y + b.y) / 2, span:Math.hypot(a.x - b.x, a.y - b.y)};
+}
+canvas.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || pointers.size >= 2) return;
+  canvas.setPointerCapture(event.pointerId);
+  const point = pointer(event);
+  if (!pointers.size) moving = false;
+  pointers.set(event.pointerId, {...point, origin:point});
+  if (pointers.size === 2) { moving = true; tap = null; }
+});
+canvas.addEventListener("pointermove", event => {
+  const last = pointers.get(event.pointerId);
+  if (!last) return;
+  const next = {...pointer(event), origin:last.origin};
+  if (pointers.size === 2) {
+    const other = [...pointers].find(([id]) => id !== event.pointerId)[1];
+    const before = pair(last, other), after = pair(next, other);
+    zoomAt(Math.max(1, after.span) / Math.max(1, before.span), before.x, before.y, after.x, after.y);
+  } else if (moving || Math.hypot(next.x - last.origin.x, next.y - last.origin.y) >= 5) {
+    moving = true; tap = null;
+    center(cx - (next.x - last.x) / zoom, cy - (next.y - last.y) / zoom);
+    follow(false);
+  } else return;
+  pointers.set(event.pointerId, next);
+});
+canvas.addEventListener("pointerup", event => {
+  if (!pointers.delete(event.pointerId) || moving) return;
+  const {x,y} = pointer(event), now = performance.now();
+  if (tap && now - tap.now < 300 && Math.hypot(tap.x - x, tap.y - y) < 25) {
+    tap = null;
+    zoomAt(1.8, x, y);
+    return;
+  }
+  tap = {x,y,now};
+  let nearest = null, distance = 17;
+  for (const hit of hits) {
+    const d = Math.hypot(hit.x - x, hit.y - y);
+    if (d < distance) { nearest = hit.id; distance = d; }
+  }
+  select(nearest);
+});
+canvas.addEventListener("lostpointercapture", event => pointers.delete(event.pointerId));
+canvas.addEventListener("pointercancel", event => {
+  pointers.delete(event.pointerId);
+  tap = null;
+});
+canvas.addEventListener("wheel", event => {
+  event.preventDefault();
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);
+  zoomAt(Math.exp(Math.max(-1, Math.min(1, -delta * .002))), event.clientX, event.clientY);
+}, {passive:false});
+connect();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

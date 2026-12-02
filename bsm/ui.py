@@ -1,7 +1,11 @@
 from collections import Counter, deque
+from concurrent.futures import Future
+from itertools import chain
 import logging
 import math
-from time import perf_counter
+from queue import Empty
+from threading import Thread
+from time import perf_counter, time
 import tkinter as tk
 from tkinter import ttk
 import webbrowser
@@ -27,7 +31,7 @@ ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责�
 
 
 class MapWindow:
-    def __init__(self, root, settings, worker):
+    def __init__(self, root, settings, worker, lan_factory):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
         self.maps = {}
@@ -51,6 +55,11 @@ class MapWindow:
         self.editing = None
         self.dirty_layers = True
         self.assets_busy = False
+        self.lan_factory = lan_factory
+        self.lan = self.lan_start = self.lan_stopping = None
+        self.lan_dirty = True
+        self.lan_state = None
+        self.lan_published = 0
 
         set_palette(self.store.data.get("theme", "dark"))
         apply_theme(root)
@@ -74,13 +83,17 @@ class MapWindow:
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
         actions.grid(row=0, column=3, sticky="w")
-        self.theme_button = Pill(top, self.toggle_theme, compact=True)
-        self.theme_button.grid(row=0, column=5, sticky="e", padx=(0, 8))
+        appearance = ttk.Frame(top)
+        appearance.grid(row=0, column=5, sticky="e")
+        self.lan_button = Pill(appearance, self.toggle_lan, "📱 手机", compact=True)
+        self.lan_button.pack(side="left", padx=(0, 4))
+        self.theme_button = Pill(appearance, self.toggle_theme, compact=True)
+        self.theme_button.pack(side="left", padx=(0, 8))
         self.update_theme_button()
         self.chip = StatusChip(top)
         self.chip.grid(row=0, column=6, sticky="e")
         top.columnconfigure(4, weight=1)
-        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, self.theme_button,
+        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, appearance,
                  self.chip)
 
         def arrange_toolbar(event):
@@ -97,6 +110,10 @@ class MapWindow:
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
         ttk.Label(status_bar, textvariable=self.status, padding=(10, 4), style="Status.TLabel").pack(
             side="left")
+        self.lan_status = tk.StringVar()
+        ttk.Label(status_bar, textvariable=self.lan_status, style="Status.TLabel").pack(side="left")
+        self.lan_link_button = Pill(status_bar, lambda: self.show_lan_links(self.lan_urls),
+                                    "手机链接", compact=True, background=C.STATUS)
         ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(10, 4),
                   style="Status.TLabel").pack(side="right")
         self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
@@ -110,6 +127,7 @@ class MapWindow:
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
         self.build_assets_card()
+        self.build_lan_card()
         self.sidebar_edge = tk.Frame(body, width=1, bg=C.BORDER)
         self.layout_sidebar()
         self.refresh_extras()
@@ -143,6 +161,8 @@ class MapWindow:
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
         root.after(40, self.poll)
+        if self.lan_settings().get("enabled"):
+            self.start_lan(show_card=False)
 
     def build_sidebar(self):
         self.tab_bar = Segmented(self.sidebar, TABS, self.show_tab, "layers")
@@ -289,6 +309,7 @@ class MapWindow:
         self.layers_changed()
 
     def layers_changed(self):
+        self.lan_dirty = True
         self.schedule_save()
         self.rebuild_filters()
         self.dirty_layers = True
@@ -316,6 +337,7 @@ class MapWindow:
                 for entry in self.store.markers(self.region)]
 
     def refresh_extras(self, refresh_search=True):
+        self.lan_dirty = True
         extras = self.extra_points()
         markers = [p for p in extras if p.category == "自定义标记"]
         self.set_list(self.marker_list, markers, (p.name for p in markers))
@@ -412,9 +434,13 @@ class MapWindow:
         point = self.selected
         if point and point.category != "自定义标记":
             is_done = self.store.toggle(self.region, point.id)
-            self.select_point(None if is_done and self.hide_done.get() else point)
-            self.rebuild_filters()
-            self.refresh_nearby()
+            self.refresh_completion(is_done)
+
+    def refresh_completion(self, hide_selected):
+        self.lan_dirty = True
+        self.select_point(None if hide_selected and self.hide_done.get() else self.selected)
+        self.rebuild_filters()
+        self.refresh_nearby()
 
     def add_here(self):
         self.edit_marker(*self.context_coords)
@@ -507,6 +533,7 @@ class MapWindow:
         if self.choice != "auto":
             self.set_region(self.choice)
         self.status.set(f"{REGIONS[self.region]}  ·  搜索中")
+        self.chip.update_state("搜索中", "wait")
         self.refresh_nearby()
         self.request_draw()
 
@@ -699,7 +726,167 @@ class MapWindow:
     def resize_canvas(self, _):
         if self.assets_card.winfo_manager():
             self.place_assets_card()
+        if self.lan_card.winfo_manager():
+            self.place_lan_card()
         self.request_draw()
+
+    def build_lan_card(self):
+        card = self.lan_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
+                                        highlightthickness=1, padx=14, pady=10)
+        self.lan_title = tk.Label(card, bg=C.PANEL, fg=C.TEXT, font=("Microsoft YaHei UI", 13, "bold"))
+        self.lan_title.pack(anchor="w")
+        self.lan_links = tk.Frame(card, bg=C.PANEL)
+        self.lan_links.pack(fill="x", pady=6)
+        note = tk.Label(card, text="仅限同一局域网；首次开启时 Windows 防火墙可能询问，请选择“专用网络”",
+                        bg=C.PANEL, fg=C.MUTED, justify="left")
+        note.pack(anchor="w", pady=(0, 8))
+        card.bind("<Configure>", lambda event: note.configure(wraplength=max(1, event.width - 30)))
+        Pill(card, self.close_lan_card, "关闭", background=C.PANEL).pack(anchor="w")
+
+    def place_lan_card(self):
+        width = self.canvas.winfo_width()
+        self.lan_card.place(relx=.5, rely=.5, anchor="center", width=min(460, max(230, width-16)))
+        self.lan_card.lift()
+
+    def close_lan_card(self):
+        self.lan_card.place_forget()
+
+    def lan_settings(self):
+        value = self.store.data.get("lan")
+        return value if isinstance(value, dict) else {}
+
+    def toggle_lan(self):
+        if self.lan_start is not None:
+            return
+        if self.lan:
+            self.stop_lan()
+        else:
+            self.start_lan(show_card=True)
+
+    def stop_lan(self):
+        self.lan.stop(wait=False)
+        self.drain_lan_actions(128)
+        self.lan_stopping, self.lan = self.lan, None
+        self.lan_status.set("")
+        self.close_lan_card()
+        self.lan_link_button.pack_forget()
+        self.lan_button.update_label("📱 手机")
+        self.store.data["lan"]["enabled"] = False
+        self.schedule_save()
+
+    def start_lan(self, show_card):
+        port = self.lan_settings().get("port", 8765)
+        if type(port) is not int or not 1 <= port <= 65535:
+            port = 8765
+        future = self.lan_start = Future()
+        stopping, self.lan_stopping = self.lan_stopping, None
+        self.lan_show_card = show_card
+        self.lan_button.update_label("正在开启")
+
+        def start():
+            server = None
+            try:
+                if stopping:
+                    stopping.stop()
+                server = self.lan_factory(lambda: self.maps)
+                server.start(port)
+                urls = server.urls()
+            except Exception as error:
+                if server:
+                    server.stop(wait=False)
+                future.set_exception(error)
+            else:
+                future.set_result((server, urls))
+
+        Thread(target=start, name="开启手机同步", daemon=True).start()
+
+    def copy_lan_url(self, url):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.lan_title.configure(text="手机同步已开启 · 链接已复制")
+
+    def show_lan_links(self, urls, title="手机同步已开启"):
+        self.lan_title.configure(text=title)
+        for child in self.lan_links.winfo_children():
+            child.destroy()
+        for url in urls:
+            row = tk.Frame(self.lan_links, bg=C.PANEL)
+            row.pack(fill="x", pady=2)
+            variable = tk.StringVar(value=url)
+            entry = ttk.Entry(row, textvariable=variable, state="readonly")
+            entry.variable = variable
+            entry.pack(side="left", fill="x", expand=True)
+            Pill(row, lambda link=url: self.copy_lan_url(link), "复制链接",
+                 background=C.PANEL).pack(side="left", padx=(6, 0))
+        if not urls and self.lan:
+            tk.Label(self.lan_links, text="未找到局域网地址", bg=C.PANEL, fg=C.MUTED).pack(anchor="w")
+        self.place_lan_card()
+
+    def poll_lan(self, now):
+        if self.lan_start is not None and self.lan_start.done():
+            future, self.lan_start = self.lan_start, None
+            try:
+                self.lan, self.lan_urls = future.result()
+            except Exception:
+                logging.exception("开启手机同步失败")
+                self.lan_button.update_label("📱 手机")
+                self.lan_status.set("· 手机同步启动失败")
+                if self.lan_show_card:
+                    self.show_lan_links((), "手机同步启动失败")
+            else:
+                self.lan_button.update_label("📱 手机", True)
+                self.lan_link_button.pack(side="left", padx=(4, 0))
+                self.store.data["lan"] = {"enabled": True, "port": self.lan.port}
+                self.schedule_save()
+                self.lan_dirty = True
+                self.lan_state = None
+                self.lan_published = 0
+                self.lan_status.set("")
+                if self.lan_show_card:
+                    self.show_lan_links(self.lan_urls)
+        if self.lan is None:
+            return
+
+        self.drain_lan_actions(32)
+        if self.lan_dirty:
+            for region in REGIONS:
+                index = self.pois.get(region)
+                markers = (Point(m["id"], m["name"], "自定义标记", m["x"], m["y"])
+                           for m in self.store.markers(region))
+                points = chain(index.points if index else (), markers)
+                self.lan.publish_pois(region, points, self.store.data["filters"],
+                                      self.store.done(region), self.hide_done.get())
+            self.lan_dirty = False
+        if now - self.lan_published >= .2:
+            fix = self.fix
+            state = dict(region=self.region, region_name=REGIONS[self.region],
+                         x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
+                         heading=float(self.heading) if self.heading is not None else None,
+                         score=float(fix.score) if fix else None, state=self.chip.text,
+                         fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],
+                         m_per_px=METERS_PER_PIXEL[self.region], map_ready=self.region in self.maps,
+                         tiles=self.lan.tile_revision, icons=self.lan.icon_revision)
+            if state != self.lan_state:
+                self.lan_state = state
+                self.lan.publish_state({**state, "t": time()})
+            self.lan_published = now
+        with self.lan.lock:
+            clients = self.lan.clients
+        suffix = f"· 手机已连接 {clients}" if clients else ""
+        if suffix != self.lan_status.get():
+            self.lan_status.set(suffix)
+
+    def drain_lan_actions(self, limit):
+        changed = False
+        for _ in range(limit):
+            try:
+                region, point_id, done = self.lan.next_action()
+            except Empty:
+                break
+            changed |= self.store.set_done(region, point_id, done)
+        if changed:
+            self.schedule_save()
+            self.refresh_completion(self.selected is not None and self.selected.id in self.done)
 
     def place_assets_card(self):
         width = self.canvas.winfo_width()
@@ -774,6 +961,8 @@ class MapWindow:
                     self.assets_card.place_forget()
                     self.assets_offer.pack_forget()
                     pin.cache_clear()
+                    if self.lan:
+                        self.lan.refresh_icons()
                     self.pin_images.clear()
                 elif event == "maps":
                     self.maps = payload
@@ -815,6 +1004,7 @@ class MapWindow:
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
                     self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
+            self.poll_lan(now)
             if now-self.last_nearby >= .5:
                 self.refresh_nearby()
             if self.fix and self.follow:
@@ -952,6 +1142,14 @@ class MapWindow:
             c.itemconfigure(self.ring, state="hidden")
 
     def close(self):
+        if self.lan:
+            self.lan.stop(wait=False)
+            self.drain_lan_actions(128)
+        if self.lan_start is not None:
+            def stop_after_start(future):
+                if future.exception() is None:
+                    future.result()[0].stop(wait=False)
+            self.lan_start.add_done_callback(stop_after_start)
         if self.save_pending is not None:
             self.root.after_cancel(self.save_pending)
             self.flush_store()
