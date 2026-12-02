@@ -303,7 +303,9 @@ class Tracker:
                 self.lost_since = now
             elapsed = now - self.lost_since
             if elapsed <= 3 and now >= self.next_local:
-                self.next_local = now + .5
+                # Retry once on the next 5 Hz sample after a transient HUD interruption.
+                # Subsequent local retries keep the normal throttle and confidence checks.
+                self.next_local = now + (.18 if elapsed == 0 else .5)
                 hit = self.matcher.reacquire(frame, self.last_fix, 90 + 40 * elapsed)
                 # Require strong single-frame confidence outside the tracking radius.
                 if hit and hit.score >= STRONG_SCORE and hit.margin >= STRONG_MARGIN:

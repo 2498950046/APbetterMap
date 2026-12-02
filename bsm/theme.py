@@ -78,7 +78,7 @@ def recolor(widget, mapping):
                     value = str(widget.itemcget(item, option)).lower()
                 except Exception:  # noqa: BLE001 — 图片元素没有 fill/outline
                     continue
-                if value in mapping:
+                if value in mapping and "fixed-color" not in widget.gettags(item):
                     widget.itemconfigure(item, **{option: mapping[value]})
     paint = getattr(widget, "paint", None)
     if callable(paint):

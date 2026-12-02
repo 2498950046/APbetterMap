@@ -143,7 +143,7 @@ class Round18Tests(unittest.TestCase):
         self.assertEqual(len(drawings["xysg"]), limit + 1)
         self.assertEqual(len(drawings["fls"]), limit)
         window = SimpleNamespace(canvas=Mock(), draw_mode="pen", stroke=None, map_coords=Mock(),
-                                 status=Mock(), drawings=lambda: drawings["fls"])
+                                 status=Mock(), hide_tooltip=Mock(), drawings=lambda: drawings["fls"])
         window.show_route_limit = lambda: MapWindow.show_route_limit(window)
         MapWindow.press(window, object())
         self.assertIsNone(window.stroke)

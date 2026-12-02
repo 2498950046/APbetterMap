@@ -300,7 +300,8 @@ class MapWindow:
         root.bind("<space>", self.done_space)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
-        root.after(40, self.poll)
+        root.bind("<Destroy>", self.cancel_timers, add="+")
+        self.poll_timer = root.after(40, self.poll)
         if self.lan_settings().get("enabled"):
             self.start_lan(show_card=False)
 
@@ -690,6 +691,7 @@ class MapWindow:
             self.report_migration("没有找到旧版本的进度")
 
     def show_migration_card(self, candidate, manual):
+        self.close_migration_card()
         card = self.migration_card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
                                               highlightbackground=C.BORDER, padx=18, pady=14)
         self.migration_card_manual = manual
@@ -752,6 +754,7 @@ class MapWindow:
         data = self.store.data
         self.hide_done.set(data["hide_done"])
         self.sync_explore_buttons()
+        self.scan_meters_label.configure(text=f"{data['scan_meters']} 米")
         self.layout_sidebar()
         if C.name != data["theme"]:
             self.toggle_theme()
@@ -1087,7 +1090,7 @@ class MapWindow:
                 restored.append(True)
                 set_noactivate(hwnd, previous_style)
 
-        self.root.after(1000, restore_style)
+        self.startup_style_timer = self.root.after(1000, restore_style)
         # 兜底：启动后 3 秒内如果系统仍把前台给了本窗口（用户没点它），把前台还给原窗口（通常是游戏）。
         # 用户一旦在本窗口点鼠标或按键，就说明是主动来用地图，立刻停止兜底并让窗口正常获得焦点。
         deadline = perf_counter() + 3
@@ -1110,9 +1113,9 @@ class MapWindow:
                 set_foreground(previous)
                 logging.info("启动时把前台还给原窗口")
             if perf_counter() < deadline:
-                self.root.after(30, guard)
+                self.startup_guard_timer = self.root.after(30, guard)
         guard()
-        self.root.after(8000, self.start_update_check)
+        self.update_timer = self.root.after(8000, self.start_update_check)
 
     def start_update_check(self):
         def check():
@@ -1173,6 +1176,7 @@ class MapWindow:
 
     def choose(self, value):
         self.choice = value
+        self.searching_since = None
         self.generation += 1
         self.worker.selection.put((self.generation, None if self.choice == "auto" else self.choice))
         self.trail.clear()
@@ -1314,6 +1318,7 @@ class MapWindow:
 
     def press(self, event):
         self.canvas.focus_set()
+        self.hide_tooltip()
         if self.draw_mode == "pen":
             if len(self.drawings()) >= MAX_STROKES:
                 self.show_route_limit()
@@ -1371,6 +1376,7 @@ class MapWindow:
             self.toggle_selected()
 
     def right_click(self, event):
+        self.hide_tooltip()
         if self.draw_mode:  # 画线模式：右键拖动 = 平移地图
             self.pan_origin = (event.x, event.y, *self.center, self.view_zoom())
             return
@@ -1466,7 +1472,7 @@ class MapWindow:
         self.overlay_enabled = tk.BooleanVar(value=cfg["enabled"])
         self.overlay_excluded = tk.BooleanVar(value=cfg["exclude_capture"])
         self.done_key_notice = getattr(self, "done_key_notice", None) or tk.StringVar()
-        self.hotkey_capture = None
+        self.hotkey_capture = self.hotkey_capture_button = None
         self.overlay_opacity = tk.StringVar()
         self.overlay_zoom_text = tk.StringVar()
         self.overlay_key_notice = getattr(self, "overlay_key_notice", None) or tk.StringVar()
@@ -1531,16 +1537,23 @@ class MapWindow:
         cards = self.__dict__.setdefault("quick_cards", {})
         current = getattr(self, "quick_card_open", None)
         if current is not None:
-            cards[current].place_forget()
-            self.quick_card_open = None
-            self.cancel_hotkey_capture()
+            self.close_quick_card()
             if current == kind:
                 return
+        if self.overlay.preview:
+            self.close_overlay_card()
         if kind not in cards:
             cards[kind] = self.build_quick_card(kind)
         cards[kind].place(relx=1, x=-12, y=12, anchor="ne")
         cards[kind].lift()
         self.quick_card_open = kind
+
+    def close_quick_card(self):
+        current = getattr(self, "quick_card_open", None)
+        if current is not None:
+            self.cancel_hotkey_capture()
+            self.quick_cards[current].place_forget()
+            self.quick_card_open = None
 
     def build_quick_card(self, kind):
         card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
@@ -1583,6 +1596,7 @@ class MapWindow:
 
     def open_overlay_card(self):
         """只打开设置卡片（不再顺手切换开关）；卡片开着时悬浮窗作为预览一直显示。"""
+        self.close_quick_card()
         if not self.overlay.settings["enabled"]:
             self.set_overlay_enabled(True)
         self.overlay.preview = True
@@ -1677,7 +1691,8 @@ class MapWindow:
         button = Pill(parent, lambda: self.begin_hotkey_capture(key, button),
                       self.overlay.settings[key], compact=True, **kwargs)
         button.bindtags((tag, *button.bindtags()))
-        button.bind("<FocusOut>", lambda _: self.cancel_hotkey_capture(key), add="+")
+        button.bind("<FocusOut>", lambda _: self.cancel_hotkey_capture(key)
+                    if self.hotkey_capture_button is button else None, add="+")
         self.hotkey_control(key)[0].append(button)
         return button
 
@@ -1686,12 +1701,14 @@ class MapWindow:
         self.hotkey_capture = key
         buttons, notice, _ = self.hotkey_control(key)
         notice.set("请按下新的快捷键…")
-        (button or buttons[0]).focus_set()
+        self.hotkey_capture_button = button or buttons[0]
+        self.hotkey_capture_button.focus_set()
 
     def cancel_hotkey_capture(self, key=None):
         active = self.hotkey_capture
         if active and (key is None or active == key):
             self.hotkey_capture = None
+            self.hotkey_capture_button = None
             self.hotkey_control(active)[1].set("")
 
     def capture_hotkey_event(self, event):
@@ -1710,6 +1727,7 @@ class MapWindow:
             notice.set("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
             return
         self.hotkey_capture = None
+        self.hotkey_capture_button = None
         other = "done_hotkey" if key == "hotkey" else "hotkey"
         if combo == cfg[other] or not binding.start(combo):
             notice.set("快捷键被占用")
@@ -1754,7 +1772,7 @@ class MapWindow:
             self.startup_hotkey_pending = False
             if not self.overlay.shown:
                 self.startup_hotkey_hint.set(hotkey_hint(self.overlay.settings))
-                self.root.after(5000, lambda: self.startup_hotkey_hint.set(""))
+                self.hotkey_hint_timer = self.root.after(5000, lambda: self.startup_hotkey_hint.set(""))
         notices = []
         if self.overlay.overlap:
             notices.append(WARNING)
@@ -1856,7 +1874,7 @@ class MapWindow:
         size = (len(matrix) + quiet * 2) * cell
         row = tk.Frame(self.lan_links, bg=C.PANEL)
         row.pack(fill="x", pady=(6, 0))
-        canvas = tk.Canvas(row, width=size, height=size, bg="#FFFFFF", highlightthickness=0)
+        canvas = tk.Canvas(row, width=size, height=size, bg="white", highlightthickness=0)
         canvas.pack(side="left")
         for r, line in enumerate(matrix):
             for c, dark in enumerate(line):
@@ -2023,6 +2041,7 @@ class MapWindow:
                     self.assets_bar.pack_forget()
                     self.assets_note.pack_forget()
                     self.assets_cancel.pack_forget()
+                    self.assets_download.update_label("下载素材")
                     self.assets_download.pack(side="left", before=self.assets_readme)
                     pin.cache_clear()
                     if self.lan:
@@ -2117,14 +2136,14 @@ class MapWindow:
             if getattr(self, "draw_deferred", False) and self.root.state() != "iconic":
                 self.request_draw()
         finally:
-            self.root.after(40, self.poll)
+            self.poll_timer = self.root.after(40, self.poll)
 
     def request_draw(self):
         if getattr(self, "draw_deferred", False) and self.root.state() == "iconic":
             return
         if not self.draw_pending:
             self.draw_pending = True
-            self.root.after_idle(self.draw)
+            self.draw_timer = self.root.after_idle(self.draw)
 
     def draw_map(self, data, width, height, zoom):
         c = self.canvas
@@ -2272,7 +2291,7 @@ class MapWindow:
             selected = color == self.pen_color and self.draw_mode == "pen"
             if selected:
                 swatch.create_oval(1, 1, 25, 25, outline=C.TEXT, width=2)
-            swatch.create_oval(5, 5, 21, 21, fill=color, outline="#10151F")
+            swatch.create_oval(5, 5, 21, 21, fill=color, outline="#10151F", tags=("fixed-color",))
         if getattr(self, "eraser_button", None) is not None:
             self.eraser_button.update_label("橡皮擦", self.draw_mode == "eraser")
 
@@ -2303,6 +2322,7 @@ class MapWindow:
             self.stroke_items = [c.create_line(*coords, fill="#10151F", width=7, capstyle="round",
                                                joinstyle="round"),
                                  c.create_line(*coords, fill=self.pen_color, width=4, capstyle="round",
+                                               tags=("fixed-color",),
                                                joinstyle="round")]
         else:
             for item in self.stroke_items:
@@ -2388,7 +2408,7 @@ class MapWindow:
                                        smooth=True, arrow="last", arrowshape=(14, 16, 7), tags=("drawing",))
                 line = c.create_line(*coords, fill=stroke["color"], width=4, capstyle="round",
                                      joinstyle="round", smooth=True, arrow="last", arrowshape=(12, 14, 5),
-                                     tags=("drawing",))
+                                     tags=("drawing", "fixed-color"))
                 self.drawing_items[stroke_id] = (shadow, line)
             else:
                 for item in self.drawing_items[stroke_id]:
@@ -2452,6 +2472,17 @@ class MapWindow:
             c.itemconfigure(self.ring, state="normal")
         else:
             c.itemconfigure(self.ring, state="hidden")
+
+    def cancel_timers(self, event):
+        if event.widget is not self.root:
+            return
+        for name in ("poll_timer", "draw_timer", "save_pending", "migration_notice_timer",
+                     "done_feedback_timer", "hotkey_hint_timer", "startup_style_timer",
+                     "startup_guard_timer", "update_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                self.root.after_cancel(timer)
+                setattr(self, name, None)
 
     def close(self):
         if self.lan:

@@ -90,8 +90,10 @@ class Pill(tk.Canvas):
         self.bind("<Leave>", lambda _: self.highlight(False))
         self.bind("<FocusIn>", lambda _: self.paint())
         self.bind("<FocusOut>", lambda _: self.paint())
+        self.bind("<Unmap>", lambda _: self.highlight(False))
+        self.bind("<Destroy>", lambda _: self.hide_tip())
         for event in ("<Button-1>", "<space>", "<Return>"):
-            self.bind(event, lambda _: self.command())
+            self.bind(event, self.activate)
         self.update_label(text)
 
     def update_label(self, text, on=False):
@@ -102,12 +104,19 @@ class Pill(tk.Canvas):
     def highlight(self, hovered):
         self.hover = hovered
         self.paint()
+        self.hide_tip()
+        if hovered and self.tip:
+            self.tip_job = self.after(350, self.show_tip)
+
+    def activate(self, _):
+        self.hide_tip()
+        return self.command()
+
+    def hide_tip(self):
         if self.tip_job is not None:
             self.after_cancel(self.tip_job)
             self.tip_job = None
-        if hovered and self.tip:
-            self.tip_job = self.after(350, self.show_tip)
-        elif self.tip_label is not None:
+        if self.tip_label is not None:
             self.tip_label.destroy()
             self.tip_label = None
 
@@ -120,8 +129,7 @@ class Pill(tk.Canvas):
                                           highlightbackground=C.BORDER)
         x = self.winfo_rootx() - top.winfo_rootx() + self.winfo_width() // 2
         y = self.winfo_rooty() - top.winfo_rooty() + self.winfo_height() + 4
-        label.update_idletasks()
-        x = min(max(4, x - label.winfo_reqwidth() // 2), top.winfo_width() - label.winfo_reqwidth() - 4)
+        x = max(4, min(x - label.winfo_reqwidth() // 2, top.winfo_width() - label.winfo_reqwidth() - 4))
         label.place(x=x, y=y)
         label.lift()
 
