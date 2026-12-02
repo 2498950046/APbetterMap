@@ -267,6 +267,28 @@ def make_lan(maps_getter):
     return LanServer(maps_getter)
 
 
+def bring_existing_window_to_front():
+    """已经开着一个时：把它的窗口调到最前面（用户主动双击启动，属于正常激活）；
+    如果窗口所在的显示器已断开（窗口在所有屏幕之外），先挪回主屏幕。"""
+    import ctypes
+    from ctypes import wintypes as w
+    user = ctypes.windll.user32
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except OSError:
+        pass
+    hwnd = user.FindWindowW(None, "蓝原更好的地图 · APbetterMap")
+    if not hwnd:
+        return
+    if user.IsIconic(hwnd):
+        user.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user.MonitorFromWindow.restype = w.HMONITOR
+    if not user.MonitorFromWindow(w.HWND(hwnd), 0):  # MONITOR_DEFAULTTONULL：不在任何显示器上
+        user.SetWindowPos(w.HWND(hwnd), None, 80, 80, 0, 0, 0x0001 | 0x0004)  # NOSIZE | NOZORDER
+    user.ShowWindow(hwnd, 5)  # SW_SHOW
+    user.SetForegroundWindow(hwnd)
+
+
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
@@ -279,6 +301,7 @@ def main():
     # 单实例：已经开着就直接退出（不弹窗、不抢焦点）
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\APbetterMap.single")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        bring_existing_window_to_front()
         return
     configure_process()
     setup_logging(console=sys.stderr is not None)

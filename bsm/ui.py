@@ -34,6 +34,27 @@ TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("mark
 ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责声明"
 
 
+def geometry_on_screen(geometry):
+    """上次保存的窗口位置是否还在某块显示器上（副屏拔掉后窗口会开在看不见的地方）。"""
+    import ctypes
+    import re
+    from ctypes import wintypes as w
+    match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", str(geometry).strip())
+    if not match:
+        return False
+    width, height = int(match[1]), int(match[2])
+    x, y = int(match[3].replace("+-", "-").lstrip("+")), int(match[4].replace("+-", "-").lstrip("+"))
+    if match[3].startswith("-") and not match[3].startswith("+"):
+        return True  # 从右边缘算起的位置（默认值），交给系统处理
+    rect = w.RECT(x + 40, y + 10, x + min(width, 200), y + min(height, 60))  # 标题栏附近要能看到
+    try:
+        user = ctypes.windll.user32
+        user.MonitorFromRect.restype = w.HMONITOR
+        return bool(user.MonitorFromRect(ctypes.byref(rect), 0))  # MONITOR_DEFAULTTONULL
+    except (AttributeError, OSError):
+        return True
+
+
 class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey):
         self.root, self.settings, self.worker = root, settings, worker
@@ -89,8 +110,9 @@ class MapWindow:
         widgets.set_scale(float(root.tk.call("tk", "scaling")) / (96 / 72))  # 高分屏按系统缩放放大
         apply_theme(root)
         root.title("蓝原更好的地图 · APbetterMap")
+        geometry = settings["geometry"] if geometry_on_screen(settings["geometry"]) else "1100x760+80+80"
         try:
-            root.geometry(settings["geometry"])
+            root.geometry(geometry)
         except tk.TclError:
             root.geometry("840x650-30+80")
         root.minsize(330, 250)
