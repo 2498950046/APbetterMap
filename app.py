@@ -364,6 +364,7 @@ def main():
     settings = load()
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()
+    done_hotkey = GlobalHotkey(binding_id=2)
     try:
         from bsm.capture import foreground
         previous = foreground()  # 启动前的前台窗口（通常是游戏），稍后还给它
@@ -385,15 +386,18 @@ def main():
             worker.events.put(("loading", startup_error))
             worker.status(startup_error)
         Thread(target=worker.run, daemon=True, name="地图定位").start()
-        window = MapWindow(root, settings, worker, make_lan, hotkey)
+        window = MapWindow(root, settings, worker, make_lan, hotkey, done_hotkey)
         window.show(previous)
         if not hotkey.start(window.overlay.settings["hotkey"]):
             window.overlay_key_notice.set("快捷键被占用")
+        if not done_hotkey.start(window.overlay.settings["done_hotkey"]):
+            window.done_key_notice.set("快捷键被占用")
         root.mainloop()
     except Exception:
         logging.exception("蓝原更好的地图启动失败")
     finally:
         hotkey.stop()
+        done_hotkey.stop()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Windows thread-owned overlay hotkey."""
+"""Windows thread-owned global hotkeys."""
 import ctypes as c
 from ctypes import wintypes as w
 from queue import SimpleQueue
@@ -19,14 +19,15 @@ def parse_hotkey(value):
 
 
 class GlobalHotkey:
-    def __init__(self):
+    def __init__(self, binding_id=1):
+        self.binding_id = binding_id
         self.events = SimpleQueue()
         self.binding = None
 
     def start(self, letter):
         if self.binding and self.binding.letter == letter:
             return True
-        replacement = _Binding(letter, self.events)
+        replacement = _Binding(letter, self.events, self.binding_id)
         replacement.start()
         replacement.ready.wait()
         if not replacement.registered:
@@ -43,8 +44,9 @@ class GlobalHotkey:
 
 
 class _Binding(Thread):
-    def __init__(self, letter, events):
+    def __init__(self, letter, events, binding_id):
         super().__init__(daemon=True, name="悬浮窗快捷键")
+        self.binding_id = binding_id
         self.letter = letter
         self.events = events
         self.ready = Event()
@@ -61,16 +63,16 @@ class _Binding(Thread):
             msg = w.MSG()
             peek(c.byref(msg), None, 0, 0, 0)
             self.thread_id = capture.thread_id()
-            self.registered = bool(register(None, 1, MODIFIERS, ord(self.letter)))
+            self.registered = bool(register(None, self.binding_id, MODIFIERS, ord(self.letter)))
         finally:
             self.ready.set()
         if self.registered:
             try:
                 while receive(c.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY and msg.wParam == 1:
+                    if msg.message == WM_HOTKEY and msg.wParam == self.binding_id:
                         self.events.put("toggle")
             finally:
-                unregister(None, 1)
+                unregister(None, self.binding_id)
 
     def close(self):
         if self.is_alive():

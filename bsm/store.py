@@ -27,7 +27,7 @@ def _stamp():
 
 def overlay_defaults():
     return {"enabled": False, "x": .025, "y": .32, "w": 0, "h": 0,
-            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M"}
+            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M", "done_hotkey": "D"}
 
 
 def defaults():
@@ -139,6 +139,9 @@ def sanitize(raw):
             if type(value) is int and value > 0:
                 target[key] = min(600, max(160, value))
         target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
+        letter = parse_hotkey(overlay.get("done_hotkey")) or target["done_hotkey"]
+        target["done_hotkey"] = letter if letter != target["hotkey"] else (
+            "M" if target["hotkey"] == "D" else "D")
     data["drawings"] = _clean_drawings(raw.get("drawings"))
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):

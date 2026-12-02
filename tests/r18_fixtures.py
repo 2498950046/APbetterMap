@@ -13,7 +13,7 @@ def image_bytes(size=(256, 256), kind="PNG"):
 
 
 def poi_bytes(points):
-    payload = gzip.compress(json.dumps({"points": points}).encode())
+    payload = gzip.compress(json.dumps({"points": points}).encode(), mtime=0)
     return b'const data="' + base64.b64encode(payload) + b'";'
 
 
