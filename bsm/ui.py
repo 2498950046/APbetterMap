@@ -54,6 +54,7 @@ class MapWindow:
         self.drag_origin = self.preview_zoom = None
         self.follow = True
         self.zoom = min(5, max(.08, float(settings["zoom"])))
+        # 启动时优先用当前区域自己记住的缩放（下面 store 建好后再读）
         self.map_cache = None
         self.pin_images = {}
         self.pin_items = {}
@@ -71,6 +72,10 @@ class MapWindow:
         self.lan_published = 0
 
         set_palette(self.store.data.get("theme", "dark"))
+        self.zoom = self.store.data["zooms"]["main"].get(self.region, self.zoom)
+        overlay_zoom = self.store.data["zooms"]["overlay"].get(self.region)
+        if overlay_zoom:
+            self.overlay.settings["zoom"] = overlay_zoom
         widgets.set_scale(float(root.tk.call("tk", "scaling")) / (96 / 72))  # 高分屏按系统缩放放大
         apply_theme(root)
         root.title("蓝原更好的地图 · APbetterMap")
@@ -708,12 +713,42 @@ class MapWindow:
 
     def set_region(self, region):
         if self.region != region:
+            self.swap_region_zoom(self.region, region)
             self.region = region
             self.center = (SIZE/2, SIZE/2)
             self.trail.clear()
             self.cancel_marker()
             self.select_point(None)
             self.refresh_extras()
+
+    # 夏露露村是建筑密集的小村子，同样缩放下显得太小；第一次进入时默认放大一些。
+    REGION_ZOOM_FACTOR = {"xll": 2.0}
+
+    def swap_region_zoom(self, old, new):
+        """每张地图分别记住主窗口和悬浮窗的缩放；没调过的区域用按区域调整后的默认值。"""
+        zooms = self.store.data["zooms"]
+        kind = self.REGION_ZOOM_FACTOR.get
+
+        def pick(table, current):
+            if new in table:
+                return table[new]
+            # 第一次进入：优先沿用同类地图（野外对野外）最近一次的缩放，否则按比例从当前缩放推算
+            same = [z for region, z in table.items() if kind(region, 1.0) == kind(new, 1.0)]
+            if same:
+                return same[-1]
+            return min(5, max(.08, current * kind(new, 1.0) / kind(old, 1.0)))
+
+        zooms["main"].pop(old, None)
+        zooms["main"][old] = self.zoom  # 重新插入，保证“最近一次”排在最后
+        self.zoom = pick(zooms["main"], self.zoom)
+        if self.preview_zoom is not None:
+            self.preview_zoom = self.zoom
+        overlay = self.overlay.settings
+        zooms["overlay"].pop(old, None)
+        zooms["overlay"][old] = overlay["zoom"]
+        overlay["zoom"] = pick(zooms["overlay"], overlay["zoom"])
+        self.schedule_save()
+        self.overlay_changed()
 
     def recenter(self):
         self.follow = True
@@ -1573,9 +1608,12 @@ class MapWindow:
                 if future.exception() is None:
                     future.result()[0].stop(wait=False)
             self.lan_start.add_done_callback(stop_after_start)
+        # 记下当前区域的缩放（主窗口 + 悬浮窗），下次进入该区域时沿用
+        self.store.data["zooms"]["main"][self.region] = self.zoom
+        self.store.data["zooms"]["overlay"][self.region] = self.overlay.settings["zoom"]
         if self.save_pending is not None:
             self.root.after_cancel(self.save_pending)
-            self.flush_store()
+        self.flush_store()
         try:
             save({**self.settings, "geometry": self.root.geometry(),
                   "zoom": round(self.zoom, 4), "region": self.choice})

@@ -33,7 +33,9 @@ def defaults():
     return {"done": {}, "markers": {}, "filters": {},
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
-            "main_topmost": False}
+            "main_topmost": False,
+            # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
+            "zooms": {"main": {}, "overlay": {}}}
 
 
 def _number(value):
@@ -100,6 +102,13 @@ def sanitize(raw):
             if type(value) is int and value > 0:
                 target[key] = min(600, max(160, value))
         target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
+    zooms = raw.get("zooms")
+    if isinstance(zooms, dict):
+        for view in ("main", "overlay"):
+            table = zooms.get(view)
+            if isinstance(table, dict):
+                data["zooms"][view] = {region: float(min(5, max(.08, value))) for region, value in table.items()
+                                       if isinstance(region, str) and _number(value)}
     return data
 
 
