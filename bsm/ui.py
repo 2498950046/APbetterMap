@@ -15,9 +15,11 @@ from PIL import ImageTk
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
-from .explore import SAVE_DELAY, playable_mask, scan_radius, tint_image
+from .explore import (MAX_SCAN_METERS, MIN_SCAN_METERS, SAVE_DELAY, SCAN_METERS_STEP,
+                      playable_mask, scan_radius, tint_image)
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .mapdata import clear_tiles, REGIONS, SIZE
+from . import migrate
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
@@ -78,6 +80,8 @@ class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey, done_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
+        self.migration_search = self.migration_card = self.migration_notice_timer = None
+        self.migration_manual = False
         self.explore_previous = None
         self.explore_published = {}
         self.explore_radii = {}
@@ -211,14 +215,17 @@ class MapWindow:
         self.done_feedback = tk.StringVar()
         display = tk.StringVar(value=self.status.get())
         self.startup_hotkey_hint = tk.StringVar()
+        self.migration_notice = tk.StringVar()
         self.startup_hotkey_pending = True
 
         def update_status(*_):
-            display.set(self.done_feedback.get() or self.startup_hotkey_hint.get() or self.status.get())
+            display.set(self.done_feedback.get() or self.migration_notice.get()
+                        or self.startup_hotkey_hint.get() or self.status.get())
 
         self.status.trace_add("write", update_status)
         self.done_feedback.trace_add("write", update_status)
         self.startup_hotkey_hint.trace_add("write", update_status)
+        self.migration_notice.trace_add("write", update_status)
         status_bar = tk.Frame(root, bg=C.STATUS)
         status_bar.pack(side="bottom", fill="x")
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
@@ -314,6 +321,15 @@ class MapWindow:
         self.sync_explore_buttons()
         self.explore_info = ttk.Label(self.layers, style="Muted.TLabel", wraplength=250)
         self.explore_info.pack(anchor="w", pady=(4, 2))
+        radius_row = ttk.Frame(self.layers)
+        radius_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(radius_row, text="扫描半径", style="Muted.TLabel").pack(side="left")
+        Pill(radius_row, lambda: self.change_scan_meters(-SCAN_METERS_STEP), "−",
+             compact=True).pack(side="left", padx=(6, 0))
+        self.scan_meters_label = ttk.Label(radius_row, width=6, anchor="center")
+        self.scan_meters_label.pack(side="left")
+        Pill(radius_row, lambda: self.change_scan_meters(SCAN_METERS_STEP), "+", compact=True).pack(side="left")
+        self.scan_meters_label.configure(text=f"{self.store.data['scan_meters']} 米")
         self.explore_clear = Pill(self.layers, self.reset_explore, "清空本图扫图记录", compact=True)
         self.explore_clear.pack(anchor="w", pady=(0, 6))
         self.filters = DarkList(self.layers, self.click_filter, self.pin_image)
@@ -348,8 +364,10 @@ class MapWindow:
                   padding=(2, 6, 0, 0)).pack(anchor="w", side="bottom")
         progress_row = ttk.Frame(self.marker_tab)
         progress_row.pack(fill="x", side="bottom", pady=(8, 0))
-        Pill(progress_row, self.export_progress, "⇩ 导出进度").pack(side="left")
-        Pill(progress_row, self.import_progress, "⇧ 导入进度").pack(side="left", padx=6)
+        Pill(progress_row, self.export_progress, "⇩ 导出进度", compact=True).pack(side="left")
+        Pill(progress_row, self.import_progress, "⇧ 导入进度", compact=True).pack(side="left", padx=4)
+        Pill(progress_row, lambda: self.search_migration(manual=True), "从旧版本导入",
+             compact=True).pack(side="left")
 
         card = tk.Frame(self.sidebar, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         card.pack(fill="x", pady=(8, 0))
@@ -483,7 +501,7 @@ class MapWindow:
             return
         now = perf_counter()
         point = fix.x, fix.y
-        radius = self.explore_radii[fix.region] = scan_radius(fix.scale)
+        radius = scan_radius(fix.region, self.store.data["scan_meters"])
         grid = self.store.explore_grid(fix.region)
         previous = self.explore_previous
         if previous and previous[0] == fix.region and now - previous[2] <= 2:
@@ -519,7 +537,7 @@ class MapWindow:
         region = self.region
         grid = self.store.explore_grid(region)
         index = self.pois.get(region)
-        radius_m = round(self.explore_radii.get(region, scan_radius()) * METERS_PER_PIXEL[region])
+        radius_m = self.store.data["scan_meters"]
         key = region, grid.version, index, radius_m
         if self.explore_info_key == key:
             return
@@ -527,10 +545,20 @@ class MapWindow:
         fraction = None
         if index is not None:
             if region not in self.explore_playable:
-                self.explore_playable[region] = playable_mask(index.points)
+                self.explore_playable[region] = playable_mask(index.points, scan_radius(region))
             fraction = grid.fraction(self.explore_playable[region])
         percent = "—" if fraction is None else f"{fraction:.0%}"
-        self.explore_info.configure(text=f"已扫 {percent}（{REGIONS[region]}） · 扫描半径约 {radius_m} 米")
+        self.explore_info.configure(text=f"已扫 {percent}（{REGIONS[region]}）")
+
+    def change_scan_meters(self, delta):
+        meters = min(MAX_SCAN_METERS, max(MIN_SCAN_METERS, self.store.data["scan_meters"] + delta))
+        if meters == self.store.data["scan_meters"]:
+            return
+        self.store.data["scan_meters"] = meters
+        self.scan_meters_label.configure(text=f"{meters} 米")
+        self.explore_previous = None  # 新半径从下一次定位开始，不补画旧线段
+        self.schedule_save()
+        self.refresh_explore_info()
 
     def cancel_explore_reset(self):
         self.explore_confirm = None
@@ -599,16 +627,157 @@ class MapWindow:
             logging.warning("导入进度失败：%s", error)
             self.status.set("导入失败：不是有效的进度文件")
             return
+        self.refresh_import()
+        if self.store.import_routes_full:
+            self.show_route_limit()
+        else:
+            self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
+
+    def refresh_import(self):
+        self.drawings_dirty = True
         self.refresh_extras()
         self.layers_changed()
         for region in self.store.explored:
             self.publish_explore(region)
         self.refresh_explore_info()
         self.select_point(None)
+
+    def report_migration(self, message):
+        if self.migration_notice_timer is not None:
+            self.root.after_cancel(self.migration_notice_timer)
+        self.migration_notice.set(message)
+        self.migration_notice_timer = self.root.after(6000, self.clear_migration_notice)
+
+    def clear_migration_notice(self):
+        self.migration_notice_timer = None
+        self.migration_notice.set("")
+
+    def search_migration(self, manual=False):
+        if not manual and not migrate.should_discover(self.store, self.settings):
+            return
+        self.migration_manual = self.migration_manual or manual
+        if self.migration_search is not None:
+            return
+        self.close_migration_card()
+        future = self.migration_search = Future()
+
+        def search():
+            try:
+                future.set_result(migrate.find_previous(self.store.path.parent.parent))
+            except Exception as error:
+                future.set_exception(error)
+
+        Thread(target=search, daemon=True, name="查找旧版本进度").start()
+
+    def poll_migration(self):
+        future = self.migration_search
+        if future is None or not future.done():
+            return
+        self.migration_search = None
+        manual, self.migration_manual = self.migration_manual, False
+        try:
+            candidate = future.result()
+        except Exception:
+            logging.exception("查找旧版本进度失败")
+            if manual:
+                self.report_migration("查找旧版本进度失败")
+            return
+        if candidate and (manual or migrate.should_discover(self.store, self.settings)):
+            self.show_migration_card(candidate, manual)
+        elif manual:
+            self.report_migration("没有找到旧版本的进度")
+
+    def show_migration_card(self, candidate, manual):
+        card = self.migration_card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
+                                              highlightbackground=C.BORDER, padx=18, pady=14)
+        self.migration_card_manual = manual
+        tk.Label(card, text="发现旧版本的进度", bg=C.PANEL, fg=C.TEXT,
+                 font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+        details = (f"{candidate.folder}\n{candidate.done} 个完成记录 · {candidate.markers} 个自定义标记"
+                   f" · {candidate.routes} 条路线 · 扫图 {candidate.explored} 张地图")
+        tk.Label(card, text=details, bg=C.PANEL, fg=C.MUTED, justify="left",
+                 font=("Microsoft YaHei UI", 10), wraplength=360).pack(anchor="w", pady=(6, 0))
+        actions = tk.Frame(card, bg=C.PANEL)
+        actions.pack(anchor="w", pady=(8, 0))
+        Pill(actions, lambda: self.import_previous(candidate), "导入", kind="primary",
+             background=C.PANEL).pack(side="left")
+        Pill(actions, self.dismiss_migration, "不用了", background=C.PANEL).pack(side="left", padx=6)
+        card.place(relx=.5, y=12, anchor="n")
+        card.lift()
+
+    def close_migration_card(self):
+        if self.migration_card is not None:
+            self.migration_card.destroy()
+            self.migration_card = None
+
+    def dismiss_migration(self):
+        try:
+            migrate.finish(self.settings)
+        except OSError:
+            logging.exception("保存旧版本进度导入选择失败")
+            self.report_migration("保存导入选择失败，请重试")
+        else:
+            self.close_migration_card()
+
+    def import_previous(self, candidate):
+        adopt = not self.store.has_progress()
+        keys = {key: self.overlay.settings[key] for key in ("hotkey", "done_hotkey")}
+        geometry = self.settings["geometry"]
+        try:
+            payload, old_settings = migrate.load_previous(candidate)
+            done, markers = self.store.import_data(payload, adopt_settings=adopt)
+        except (OSError, ValueError):
+            logging.exception("导入旧版本进度失败")
+            self.report_migration("导入旧版本进度失败")
+            return
+        self.close_migration_card()
+        try:
+            migrate.finish(self.settings, old_settings if adopt else None)
+        except OSError:
+            logging.exception("保存旧版本设置失败")
+            message = "已导入旧版本进度，但保存导入设置失败"
+        else:
+            message = f"已导入旧版本进度：新增 {done} 个完成记录、{markers} 个自定义标记"
+        if adopt:
+            self.apply_migrated_settings(keys, geometry)
+        self.refresh_import()
         if self.store.import_routes_full:
             self.show_route_limit()
-        else:
-            self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
+            message += " · " + ROUTE_LIMIT_NOTICE
+        self.report_migration(message)
+
+    def apply_migrated_settings(self, keys, geometry):
+        data = self.store.data
+        self.hide_done.set(data["hide_done"])
+        self.sync_explore_buttons()
+        self.layout_sidebar()
+        if C.name != data["theme"]:
+            self.toggle_theme()
+        self.root.wm_attributes("-topmost", data["main_topmost"])
+        self.topmost_button.update_label("📌 置顶", data["main_topmost"])
+        target = self.settings["geometry"]
+        if target != geometry and geometry_on_screen(target):
+            try:
+                self.root.geometry(target)
+            except tk.TclError:
+                logging.warning("旧版本窗口尺寸无效：%s", target)
+        choice = self.settings["region"]
+        region = self.settings["last_region"] if choice == "auto" else choice
+        self.set_region(region, remember_zoom=False)
+        self.region_picker.set(choice)
+        self.choose(choice)
+        self.zoom = data["zooms"]["main"].get(region, min(5, max(.08, self.settings["zoom"])))
+        self.overlay.settings["zoom"] = data["zooms"]["overlay"].get(region, self.overlay.settings["zoom"])
+        self.cancel_hotkey_capture()
+        changed = {key: self.overlay.settings[key] for key in keys
+                   if self.overlay.settings[key] != keys[key]}
+        for key in changed:
+            self.hotkey_controls[key][2].stop()
+            self.hotkey_controls[key][0].update_label(changed[key])
+        for key, combo in changed.items():
+            self.apply_hotkey_combo(key, combo)
+        self.explore_previous = None
+        self.overlay_changed()
 
     def schedule_save(self):
         if self.save_pending is None:
@@ -1014,9 +1183,10 @@ class MapWindow:
         self.refresh_nearby()
         self.request_draw()
 
-    def set_region(self, region):
+    def set_region(self, region, *, remember_zoom=True):
         if self.region != region:
-            self.swap_region_zoom(self.region, region)
+            if remember_zoom:
+                self.swap_region_zoom(self.region, region)
             self.region = region
             self.explore_previous = None
             self.cancel_explore_reset()
@@ -1855,6 +2025,10 @@ class MapWindow:
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
+            self.poll_migration()
+            if (self.migration_card is not None and not self.migration_card_manual
+                    and self.store.has_progress()):
+                self.close_migration_card()
             if self.current_tab == "nearby":
                 self.refresh_nearby()
             if self.fix and self.follow:

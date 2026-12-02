@@ -105,6 +105,7 @@ class ExploreTests(unittest.TestCase):
         win.schedule_save = Mock()
         win.explore_pause = Mock()
         win.explore_show = Mock()
+        win.store.data["scan_meters"] = 54  # 约等于旧版 209 像素半径，便于检查边缘轮廓
         fix = SimpleNamespace(region="xysg", x=1600, y=1600, scale=1.74)
         grid = win.store.explore_grid("xysg")
         win.record_explore(fix, "跟踪中(弱)")
@@ -133,3 +134,21 @@ class ExploreTests(unittest.TestCase):
 
     def test_mark_and_render_performance(self):
         self.assertLess(median(render_timings(self.grid)), 15)
+
+
+class ScanMetersTests(unittest.TestCase):
+    def test_radius_follows_meters_per_region(self):
+        from bsm.render import METERS_PER_PIXEL
+        for region, mpp in METERS_PER_PIXEL.items():
+            self.assertAlmostEqual(scan_radius(region) * mpp, 100)
+            self.assertAlmostEqual(scan_radius(region, 50) * mpp, 50)
+            self.assertAlmostEqual(scan_radius(region, 999) * mpp, 200)
+            self.assertAlmostEqual(scan_radius(region, 1) * mpp, 30)
+
+    def test_store_sanitizes_scan_meters(self):
+        from bsm.store import sanitize
+        self.assertEqual(sanitize({})["scan_meters"], 100)
+        self.assertEqual(sanitize({"scan_meters": 140})["scan_meters"], 140)
+        self.assertEqual(sanitize({"scan_meters": 5000})["scan_meters"], 200)
+        self.assertEqual(sanitize({"scan_meters": "x"})["scan_meters"], 100)
+        self.assertEqual(sanitize({"scan_meters": True})["scan_meters"], 100)

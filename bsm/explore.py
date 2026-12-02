@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from .mapdata import SIZE
+from .render import METERS_PER_PIXEL
 
 CELL = 16
 SIDE = SIZE // CELL
@@ -22,23 +23,34 @@ MAX_JUMP = 400
 SAVE_DELAY = 30
 
 
-def scan_radius(scale=DEFAULT_SCALE):
-    if not math.isfinite(scale) or scale <= 0:
-        scale = DEFAULT_SCALE
-    return MINIMAP_RADIUS * min(2.1, max(1.4, scale))
+# 玩家反馈游戏内扫描范围约 100 米；可在「图层」页调整。
+DEFAULT_SCAN_METERS, MIN_SCAN_METERS, MAX_SCAN_METERS, SCAN_METERS_STEP = 100, 30, 200, 10
+
+
+def clamp_scan_meters(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return DEFAULT_SCAN_METERS
+    return int(min(MAX_SCAN_METERS, max(MIN_SCAN_METERS, round(value))))
+
+
+def scan_radius(region=None, meters=DEFAULT_SCAN_METERS):
+    """扫描半径（大地图像素）。未知区域退回旧的小地图可视半径。"""
+    if region in METERS_PER_PIXEL:
+        return clamp_scan_meters(meters) / METERS_PER_PIXEL[region]
+    return MINIMAP_RADIUS * DEFAULT_SCALE
 
 
 def cell_point(x, y):
     return min(SIDE - 1, max(0, int(x // CELL))), min(SIDE - 1, max(0, int(y // CELL)))
 
 
-def playable_mask(points):
+def playable_mask(points, radius=None):
     """Approximate playable terrain by buffering the region's POIs by 1.2 nominal scan radii."""
     seeds = np.zeros((SIDE, SIDE), np.uint8)
     for point in points:
         x, y = cell_point(point.x, point.y)
         seeds[y, x] = 255
-    r = round(1.2 * scan_radius() / CELL)
+    r = round(1.2 * (radius or scan_radius()) / CELL)
     kernel = np.zeros((2 * r + 1, 2 * r + 1), np.uint8)
     cv2.circle(kernel, (r, r), r, 1, -1)
     return cv2.dilate(seeds, kernel)

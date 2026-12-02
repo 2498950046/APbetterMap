@@ -393,6 +393,7 @@ def main():
             window.overlay_key_notice.set("快捷键被占用")
         if not done_hotkey.start(window.overlay.settings["done_hotkey"]):
             window.done_key_notice.set("快捷键被占用")
+        window.search_migration()
         root.mainloop()
     except Exception:
         logging.exception("蓝原更好的地图启动失败")

@@ -10,11 +10,12 @@ import tempfile
 import uuid
 
 from .mapdata import REGIONS, ROOT
-from .explore import ExploreGrid
+from .explore import DEFAULT_SCAN_METERS, ExploreGrid, clamp_scan_meters
 from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
 EXPORT_KIND = "APbetterMap-progress"
+PROGRESS_KEYS = ("done", "markers", "drawings")
 
 
 def beijing_now():
@@ -36,6 +37,7 @@ def defaults():
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "show_explored": True, "explore_paused": False,
+            "scan_meters": DEFAULT_SCAN_METERS,
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
@@ -116,6 +118,8 @@ def sanitize(raw):
     for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused"):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
+    if "scan_meters" in raw:
+        data["scan_meters"] = clamp_scan_meters(raw["scan_meters"])
     if raw.get("theme") in ("dark", "light"):
         data["theme"] = raw["theme"]
     lan = raw.get("lan")
@@ -273,14 +277,27 @@ class UserStore:
 
     def import_from(self, path):
         """合并导入：完成记录取并集，自定义标记按 id 去重（已有的保留）。导入前先另存一份当前存档。"""
-        raw = _read_json(path)
+        return self.import_data(_read_json(path))
+
+    def has_progress(self):
+        return (any(any(self.data[key].values()) for key in PROGRESS_KEYS)
+                or any(self.explore_grid(region).cells.any() for region in REGIONS))
+
+    def import_data(self, raw, *, adopt_settings=False):
         if not isinstance(raw, dict) or raw.get("kind") not in (EXPORT_KIND, None):
             raise ValueError("不是本软件导出的进度文件")
         incoming = sanitize(raw)
+        adopt_settings = adopt_settings and not self.has_progress()
         if self.path.exists():
             shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.before-import-{_stamp()}"))
         new_done = new_markers = 0
         self.import_routes_full = False
+        if adopt_settings:
+            for key in incoming.keys() - set(PROGRESS_KEYS):
+                if key == "overlay":
+                    self.data[key].update(incoming[key])
+                else:
+                    self.data[key] = incoming[key]
         for region, ids in incoming["done"].items():
             current = self.done(region)
             added = set(ids) - current
@@ -310,8 +327,6 @@ class UserStore:
         if isinstance(explored, dict):
             for region in REGIONS.keys() & explored.keys():
                 grid = self.explore_grid(region)
-                version = grid.version
                 grid.merge(explored[region])
-                if grid.version != version:
-                    grid.save()
+                grid.save()
         return new_done, new_markers
