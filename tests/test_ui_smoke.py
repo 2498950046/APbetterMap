@@ -60,6 +60,7 @@ class FakeLan:
         self.publish_state = Mock()
         self.publish_pois = Mock()
         self.publish_explore = Mock()
+        self.publish_sweep = Mock()
         self.refresh_tiles = Mock()
         self.refresh_icons = Mock()
 
@@ -72,6 +73,10 @@ class FakeLan:
 
     def urls(self):
         return ("http://127.0.0.1:8765/",)
+
+    def next_sweep_action(self):
+        from queue import Empty
+        raise Empty
 
     def next_action(self):
         return self.actions.get_nowait()
@@ -115,6 +120,42 @@ class UISmokeTests(unittest.TestCase):
         self.addCleanup(self.check_callbacks)
         self.root.update_idletasks()
         self.assertEqual(self.root.state(), "withdrawn")
+
+    def test_sweep_tab_layer_theme_and_catch_viewer(self):
+        from unittest.mock import patch
+        import numpy as np
+        from bsm.sweep import save_catch_image
+
+        window = self.win
+        window.show_tab("sweep")
+        window.toggle_sweep()
+        self.assertTrue(self.worker.sweep_active.is_set())
+        window.change_sweep_radius("foot_radius", 5)
+        self.assertEqual(window.sweep.foot_radius, 40)
+        self.assertTrue(window.sweep.record(REGION, FIX.x, FIX.y))
+        window.sweep_changed()
+        self.assertIsNotNone(window.sweep_view(REGION)[1])
+        window.toggle_sweep_visibility()
+        self.assertIsNone(window.sweep_view(REGION)[1])
+        self.assertIsNone(window.overlay.sweep(REGION)[1])
+        window.toggle_sweep_visibility()
+        color = C.SWEEP
+        with patch.object(ui, "dark_title"):
+            window.toggle_theme()
+        self.assertNotEqual(C.SWEEP, color)
+        window.manual_catch("星彩", False)
+        record = window.sweep.today_catches()[0]
+        record["image"] = save_catch_image(np.zeros((120, 200, 3), np.uint8), record["day"],
+                                           record["id"], record["region"], root=window.catch_root)
+        # Move to the same region as the record to keep locator selection unchanged.
+        window.open_catch_viewer()
+        self.assertIsNotNone(window.catch_photo)
+        self.assertEqual(window.catch_viewer.winfo_toplevel(), self.root)
+        window.jump_to_catch()
+        self.assertIsNone(window.catch_viewer)
+        self.assertEqual(window.selected.id, record["id"])
+        window.undo_catch()
+        self.assertFalse(window.sweep.today_catches())
 
     def destroy(self):
         if not self.closed:

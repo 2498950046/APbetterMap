@@ -1,7 +1,13 @@
+from queue import SimpleQueue
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 import app
+from bsm.kibo_catch import CatchFrame
+from bsm.locator import Fix
+from bsm.mount import MountState
 
 
 class WorkerTests(unittest.TestCase):
@@ -45,6 +51,37 @@ class WorkerTests(unittest.TestCase):
         events = list(worker.drain())
         pois = next(payload for event, payload in events if event == "pois")
         self.assertTrue(set(pois) <= {"xysg", "fls"})
+
+
+    def test_sweep_samples_mount_and_records_one_result_at_last_fix(self):
+        capture = Mock()
+        capture.character_keys.side_effect = [(frozenset(), False), (frozenset(), True),
+                                               (frozenset(), False), (frozenset(), False),
+                                               (frozenset(), False), None]
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        capture.grab_client.return_value = frame
+        sampler = app.SweepSampler(capture, SimpleQueue())
+        sampler.ocr = Mock(unavailable=False)
+        snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+        fix = Fix("xysg", 100, 200, .9, 1, .2)
+        special = CatchFrame(True, True, prefix="星彩", shiny=True)
+        with (patch.object(app, "detect_mount_state", return_value=MountState(True)) as mount,
+              patch.object(app, "analyze_catch_frame", return_value=special) as analyze):
+            sampler.sample(1, snapshot, fix, 2)
+            sampler.sample(1.1, snapshot, fix, 2)
+            sampler.sample(2, snapshot, None, 2)
+            sampler.sample(2.1, snapshot, None, 2)
+            sampler.sample(2.7, snapshot, None, 2)
+            sampler.sample(3, snapshot, None, 2)
+        mount.assert_called_once_with(frame, (1280, 720))
+        self.assertEqual(analyze.call_count, 2)
+        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, False, 1)))
+        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, True, 1.1)))
+        name, (generation, anchor, _, action, result, screenshot) = sampler.events.get_nowait()
+        self.assertEqual((name, generation, anchor, action, result), ("sweep_catch", 2, fix, "new", special))
+        self.assertIs(screenshot, frame)
+        self.assertTrue(sampler.events.empty())
+        self.assertFalse(sampler.active)
 
 
 if __name__ == "__main__":

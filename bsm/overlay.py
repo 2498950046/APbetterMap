@@ -7,7 +7,7 @@ from time import perf_counter
 import tkinter as tk
 from tkinter import font
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from . import capture
 from .explore import tint_image
@@ -79,6 +79,8 @@ class OverlayWindow:
         self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
         self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
         self.coverage = lambda region: (None, None)
+        self.sweep = lambda region: (None, None, ())
+        self.catches = lambda region: ()
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
         self.overlap = self.affinity_error = False
@@ -390,19 +392,27 @@ class OverlayWindow:
         data = maps.get(region)
         zoom = self.settings["zoom"]
         coverage_version, cells = self.coverage(region)
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name, coverage_version)
+        sweep_version, sweep_mask, uncovered = self.sweep(region)
+        crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
+                    coverage_version, sweep_version)
         key = crop_key, heading, stale
         if key == self.draw_key or now < self.next_draw:
             return
         if crop_key != self.crop_key:
             self.base = Image.new("RGBA", (width, height), C.CANVAS)
             if data is not None:
-                crop = viewport_image(data, center, zoom, width, height)
+                crop = viewport_image(data, center, zoom, width, height, sweep_mask, C.name,
+                                      uncovered if zoom <= .2 else ())
                 if crop:
                     image, x, y = crop
                     tint_image(image, cells, center, zoom, width, height, (x, y), C.EXPLORED)
                     self.base.paste(image, (x, y))
                 draw_lines(self.base, self.lines(region), center, zoom, width, height)
+                painter = ImageDraw.Draw(self.base)
+                for entry in self.catches(region):
+                    x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
+                    painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
+                                    fill=C.SWEEP, outline=C.CANVAS)
                 points, done = pins(region, center, zoom, width, height)
                 for p in points:
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)

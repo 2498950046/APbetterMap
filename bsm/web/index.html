@@ -55,6 +55,9 @@ section { position:fixed; bottom:max(10px,env(safe-area-inset-bottom)); left:50%
 h1 { font-size:16px; margin:0; overflow-wrap:anywhere }
 p { margin:4px 0 0; color:var(--muted) }
 #done { width:100% }
+#sweepCatches { max-height:30vh; overflow:auto }
+#sweepCatches button { display:block; width:100%; text-align:left; margin-top:4px }
+#sweepPanel { position:fixed; top:68px; bottom:auto; right:10px; left:auto; transform:none; width:auto; max-width:calc(100vw - 20px); padding:10px; background:var(--panel); border-radius:10px }
 </style>
 </head>
 <body>
@@ -63,8 +66,16 @@ p { margin:4px 0 0; color:var(--muted) }
   <strong id="region">地图</strong>
   <span id="status" role="status">正在连接</span>
   <button id="follow" aria-pressed="true">跟随</button>
+  <button id="sweepButton" aria-expanded="false">刷奇波</button>
   <button id="theme" aria-label="切换主题">◐</button>
 </header>
+<section id="sweepPanel" aria-label="刷奇波" hidden>
+  <p id="sweepStats" role="status"></p>
+  <button id="sweepRecord">记录</button>
+  <button id="sweepVisibility">显示覆盖</button>
+  <button id="sweepClear">清空今日</button>
+  <div id="sweepCatches"></div>
+</section>
 <div id="offline" role="status" hidden>连接已断开</div>
 <section id="sheet" aria-label="点位详情" hidden>
   <div class="detail">
@@ -128,6 +139,119 @@ function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
   follow(false);
 }
 
+let sweep = null, sweepRequest = 0;
+async function loadSweep() {
+  if (!state.region) return;
+  const request = ++sweepRequest;
+  try {
+    const response = await fetch("/api/sweep?region=" + encodeURIComponent(state.region));
+    if (!response.ok) return;
+    const data = await response.json();
+    if (request !== sweepRequest) return;
+    sweep = data;
+    const [kc, kt] = sweep.stats.kibo, [bc, bt] = sweep.stats.boss;
+    const covered = kc + bc, total = kt + bt;
+    const summary = sweep.catch_summary;
+    const pct = total ? Math.round(100 * covered / total) + "%" : "—";
+    $("sweepStats").textContent = `点位覆盖 ${pct} · ${covered}/${total} · 今日特殊奇波 ${summary.total}`;
+    $("sweepCatches").replaceChildren(...sweep.catches.map(record => {
+      const button = document.createElement("button");
+      button.textContent = record.time + " · " + (record.name || record.prefix || "闪光");
+      button.onclick = () => {
+        follow(false);
+        center(record.x, record.y);
+        zoom = Math.max(zoom, .4);
+      };
+      return button;
+    }));
+    $("sweepRecord").textContent = sweep.enabled ? "暂停记录" : "记录";
+    $("sweepVisibility").textContent = sweep.visible ? "隐藏覆盖" : "显示覆盖";
+    needsDraw = true;
+  } catch {
+    // Reconnect or the next sweep event refreshes this snapshot.
+  }
+}
+async function sweepAction(action) {
+  if (!state.region) return;
+  try {
+    const response = await fetch("/api/sweep", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({region:state.region, action})
+    });
+    if (!response.ok) throw Error();
+  } catch {
+    $("sweepStats").textContent = "刷奇波设置更新失败";
+  }
+}
+$("sweepButton").onclick = () => {
+  const panel = $("sweepPanel");
+  panel.hidden = !panel.hidden;
+  $("sweepButton").setAttribute("aria-expanded", String(!panel.hidden));
+  if (!panel.hidden) loadSweep();
+};
+$("sweepRecord").onclick = () => sweepAction("toggle");
+$("sweepVisibility").onclick = () => sweepAction("visibility");
+$("sweepClear").onclick = () => {
+  if (confirm("清空今天的刷奇波覆盖？")) sweepAction("clear");
+};
+
+function drawSweep() {
+  if (!sweep) return;
+  if (sweep.visible) {
+    ctx.save();
+    ctx.fillStyle = ctx.strokeStyle = sweep.color || "#65F0C3";
+    ctx.globalAlpha = .26;
+    ctx.lineCap = "round";
+    const scale = zoom / state.m_per_px;
+    ctx.beginPath();
+    for (const stroke of sweep.strokes) {
+      for (let i = 0; i < stroke.length; i++) {
+        const [px, py, radius = 100] = stroke[i];
+        const [x, y] = screen(px, py);
+        const r = radius * scale;
+        ctx.moveTo(x + r, y);
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+      }
+    }
+    ctx.fill();
+    for (const stroke of sweep.strokes) {
+      for (let i = 1; i < stroke.length; i++) {
+        const [x, y] = screen(...stroke[i - 1]);
+        const [a, b] = screen(...stroke[i]);
+        ctx.lineWidth = 2 * (stroke[i][2] || 100) * scale;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(a, b);
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+    if ((sweep.enabled || sweep.strokes.length) && zoom <= .2) {
+      for (const [px, py, boss] of sweep.uncovered || []) {
+        const [x, y] = screen(px, py);
+        ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
+        ctx.beginPath();
+        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+}
+function drawCatches() {
+  if (!sweep) return;
+  ctx.save();
+  ctx.fillStyle = sweep.color || "#65F0C3";
+  for (const record of sweep.catches) {
+    const [x, y] = screen(record.x, record.y);
+    ctx.beginPath();
+    ctx.moveTo(x, y - 7); ctx.lineTo(x + 7, y);
+    ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
 function useState(next) {
   if (!next.region) return;
   const regionChanged = next.region !== state.region;
@@ -139,6 +263,7 @@ function useState(next) {
     pois = [];
     categories = {};
     poiVersion = -1;
+    sweep = null;
   }
   const now = performance.now();
   const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
@@ -155,7 +280,7 @@ function useState(next) {
   $("status").textContent = state.state;
   $("status").dataset.level = state.state === "已定位" ? "ok" :
     /^(搜索中|跟踪中)/.test(state.state) ? "wait" : "off";
-  if (regionChanged) loadPois();
+  if (regionChanged) { loadPois(); loadSweep(); }
   updateSheet();
   needsDraw = true;
 }
@@ -176,6 +301,7 @@ function connect() {
     $("offline").hidden = true;
   };
   stream.addEventListener("state", event => useState(JSON.parse(event.data)));
+  stream.addEventListener("sweep", loadSweep);
   stream.addEventListener("pois", event => {
     if (Number(event.data) !== poiVersion) loadPois();
     $("offline").hidden = true;
@@ -414,7 +540,9 @@ function frame(now) {
       for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
     }
     trimTiles();
+    drawSweep();
     drawPins();
+    drawCatches();
     drawPlayer(marker);
   }
   requestAnimationFrame(frame);

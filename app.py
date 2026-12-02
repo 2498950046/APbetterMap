@@ -1,5 +1,6 @@
 """蓝原更好的地图（APbetterMap）入口。"""
 import argparse
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
@@ -15,6 +16,8 @@ from bsm.assets import download_all, download_bundle, missing_assets
 from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
+from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
+from bsm.mount import MountMonitor, detect_mount_state
 from bsm.poi import FILES, POIIndex
 from bsm.locator import Matcher, SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -29,6 +32,7 @@ class LiveWorker:
         self.events = SimpleQueue()
         self.selection = SimpleQueue()
         self.stop = Event()
+        self.sweep_active = Event()
         self.asset_stop = Event()
         self.asset_thread = None
         self.asset_results = SimpleQueue()
@@ -197,6 +201,7 @@ class LiveWorker:
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
+        sweep = SweepSampler(capture, self.events)
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -263,8 +268,87 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
+            if self.sweep_active.is_set():
+                try:
+                    sweep.sample(start, snapshot, fix if located else None, generation)
+                except (OSError, cv2.error):
+                    logging.debug("刷奇波抓屏失败", exc_info=True)
+            elif sweep.active:
+                sweep.reset()
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
+
+
+class SweepSampler:
+    """游戏前台时读取按键状态和结算/HUD 像素。"""
+
+    def __init__(self, capture, events):
+        self.capture, self.events = capture, events
+        self.mount = MountMonitor()
+        self.catch = CatchMonitor()
+        self.ocr = WinOcr()
+        self.context = None
+        self.reset()
+
+    def reset(self):
+        self.active = False
+        self.keys = None
+        self.pressed_until = -1
+        self.anchor = None
+        self.next_mount = self.next_catch = 0
+        self.mount.reset()
+        self.catch.reset()
+
+    def sample(self, now, snapshot, fix, generation):
+        hwnd, client, _ = snapshot
+        context = hwnd, client[2:] if client else None, generation
+        if context != self.context:
+            self.context = context
+            self.reset()
+        keys = self.capture.character_keys()
+        if keys is None or not client:
+            if self.active:
+                self.reset()
+            return
+        down, tapped = keys
+        if self.keys is not None and (down - self.keys or (tapped and not down)):
+            self.pressed_until = now + 1
+        self.keys = down
+        if not self.active:
+            self.active = True
+            self.ocr.initialize()
+        if fix is not None:
+            if now >= self.next_mount:
+                self.next_mount = now + .25
+                hud = self.capture.grab_client(mount_only=True)
+                if hud is not None:
+                    self.mount.update(detect_mount_state(hud, client[2:]))
+            self.catch.reset()
+            self.anchor = now, fix
+            pressed = now <= self.pressed_until
+            self.pressed_until = -1
+            self.events.put(("sweep_fix", (generation, fix, self.mount.state.mounted, pressed, now)))
+            return
+        if self.ocr.unavailable or not self.anchor or now < self.next_catch:
+            return
+        anchor_time, anchor = self.anchor
+        # 结算会隐藏小地图，只使用进入结算前的近期位置。
+        if now - anchor_time > 30:
+            return
+        self.next_catch = now + .6
+        frame = self.capture.grab_client()
+        if frame is None:
+            return
+        result = analyze_catch_frame(frame, self.ocr.recognize, enhance=True)
+        action = self.catch.evaluate(result, now)
+        if action is None:
+            return
+        if action[0] == "new":
+            catch_id = uuid.uuid4().hex[:12]
+            self.catch.bind_id(catch_id)
+        else:
+            catch_id = action[1]
+        self.events.put(("sweep_catch", (generation, anchor, catch_id, action[0], result, frame)))
 
 
 def timed_search(matcher, frame, region):

@@ -12,6 +12,7 @@ import numpy as np
 from .calibrate import (calibrate_minimap, clipped_roi, pad_roi, plausible,
                         prior_circle, prior_distance, roi_bounds, search_size)
 from .config import load, save_calibration
+from .mount import mount_crop
 
 REFERENCE_ROI = (40, 20, 350, 310)
 
@@ -218,6 +219,28 @@ class Capture:
             self._use_circle(size, detection[:3], source)
             if prior_distance(self.circle, prior_circle(width, height)) <= .05:
                 self._save_calibration(size)
+
+    def character_keys(self):
+        if self.hwnd and foreground() == self.hwnd:
+            states = [(key, _key_state(key)) for key in (0x31, 0x32, 0x33)]
+            down = frozenset(key for key, state in states if state & 0x8000)
+            tapped = any(state & 1 for _, state in states)
+            return down, tapped
+        return None
+
+    def grab_client(self, mount_only=False):
+        hwnd, client, _ = self.window_snapshot
+        if not hwnd or not client or foreground() != hwnd:
+            return None
+        left, top, width, height = client
+        if mount_only:
+            x, y = mount_crop(width, height)
+            left, top, width, height = left + x, top + y, width - x, height - y
+        from mss.exception import ScreenShotError
+        try:
+            return self._grab(dict(left=left, top=top, width=width, height=height))
+        except ScreenShotError:
+            return None
 
     def grab(self, now, calibrating=lambda: None):
         if now >= self.next_find:

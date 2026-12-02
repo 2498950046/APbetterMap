@@ -27,6 +27,7 @@ class Candidate:
     routes: int
     explored: int
     mtime: float
+    catches: int = 0
 
 
 def _user_folders():
@@ -85,8 +86,9 @@ def _read_progress(folder, deadline=float("inf")):
                 explored[region] = encoded
                 mtime = max(mtime, info.st_mtime)
     counts = [sum(map(len, data[key].values())) for key in PROGRESS_KEYS] + [len(explored)]
-    if any(counts):
-        return Candidate(folder, *counts, mtime), {**data, "explored": explored}
+    catches = len(data["sweep"]["catches"])
+    if any(counts) or catches:
+        return Candidate(folder, *counts, mtime, catches), {**data, "explored": explored}
     return None
 
 

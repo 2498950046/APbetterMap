@@ -4,12 +4,13 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
 import uuid
 
-from .mapdata import REGIONS, ROOT
+from .mapdata import REGIONS, ROOT, SIZE
 from .explore import DEFAULT_SCAN_METERS, ExploreGrid, clamp_scan_meters
 from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
@@ -32,12 +33,21 @@ def overlay_defaults():
             "hotkey": DEFAULT_OVERLAY_KEY, "done_hotkey": DEFAULT_DONE_KEY}
 
 
+def clamp_sweep_radius(value, default):
+    return round(min(200, max(5, value)), 1) if _number(value) else default
+
+
+def sweep_defaults():
+    return dict(enabled=False, visible=True, day="", strokes={}, catches=[],
+                mount_radius=100, foot_radius=35)
+
+
 def defaults():
     return {"done": {}, "markers": {}, "filters": {},
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "show_explored": True, "explore_paused": False,
-            "scan_meters": DEFAULT_SCAN_METERS,
+            "scan_meters": DEFAULT_SCAN_METERS, "sweep": sweep_defaults(),
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
@@ -105,11 +115,109 @@ def _clean_drawings(raw):
     return result
 
 
+def _clean_sweep(raw):
+    result = sweep_defaults()
+    if not isinstance(raw, dict):
+        return result
+    for key in ("enabled", "visible"):
+        if isinstance(raw.get(key), bool):
+            result[key] = raw[key]
+    for key in ("mount_radius", "foot_radius"):
+        result[key] = clamp_sweep_radius(raw.get(key), result[key])
+    day = raw.get("day")
+    if isinstance(day, str) and (re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or day == ""):
+        result["day"] = day
+    strokes = raw.get("strokes")
+    if isinstance(strokes, dict):
+        cleaned = {}
+        for region, reg_strokes in strokes.items():
+            if region not in REGIONS or not isinstance(reg_strokes, list):
+                continue
+            kept_strokes = []
+            total = 0
+            for stroke in reg_strokes:
+                if not isinstance(stroke, list):
+                    continue
+                kept_pts = []
+                for pt in stroke:
+                    if total >= 20000:
+                        break
+                    if (isinstance(pt, (list, tuple)) and len(pt) in (2, 3)
+                            and _number(pt[0]) and _number(pt[1])):
+                        px = round(min(float(SIZE), max(0.0, float(pt[0]))), 1)
+                        py = round(min(float(SIZE), max(0.0, float(pt[1]))), 1)
+                        if len(pt) == 3 and _number(pt[2]):
+                            r_m = round(min(200.0, max(5.0, float(pt[2]))), 1)
+                            kept_pts.append([px, py] if abs(r_m - 100.0) < 0.05 else [px, py, r_m])
+                        else:
+                            kept_pts.append([px, py])
+                        total += 1
+                if kept_pts:
+                    kept_strokes.append(kept_pts)
+                if total >= 20000:
+                    break
+            if kept_strokes:
+                cleaned[region] = kept_strokes
+        result["strokes"] = cleaned
+    catches = raw.get("catches")
+    if isinstance(catches, list):
+        kept_catches = []
+        seen = set()
+        for entry in catches:
+            if not isinstance(entry, dict):
+                continue
+            cid = entry.get("id")
+            ctime = entry.get("time")
+            catch_day = entry.get("day", result["day"])
+            if not isinstance(catch_day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", catch_day):
+                catch_day = ""
+            region = entry.get("region")
+            x, y = entry.get("x"), entry.get("y")
+            name = entry.get("name", "")
+            prefix = entry.get("prefix", "")
+            shiny = entry.get("shiny", False)
+            source = entry.get("source", "auto")
+            raw_image = entry.get("image", "")
+            image = ""
+            if isinstance(raw_image, str) and raw_image:
+                p = PurePosixPath(raw_image.replace("\\", "/"))
+                if p.parts[:2] == ("data", "catches") and ".." not in p.parts and p.suffix == ".jpg":
+                    image = p.as_posix()[:200]
+            if (isinstance(cid, str) and cid and isinstance(ctime, str)
+                    and isinstance(region, str) and region in REGIONS and _number(x) and _number(y)
+                    and isinstance(name, str) and prefix in ("", "异色", "星彩")
+                    and isinstance(shiny, bool) and source in ("auto", "manual")):
+                cid = cid[:32]
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                kept_catches.append({
+                    "id": cid, "day": catch_day,
+                    "time": ctime[:16],
+                    "region": region,
+                    "x": round(min(float(SIZE), max(0.0, float(x))), 1),
+                    "y": round(min(float(SIZE), max(0.0, float(y))), 1),
+                    "name": name[:40],
+                    "prefix": prefix,
+                    "shiny": shiny,
+                    "source": source,
+                    "image": image,
+                })
+        result["catches"] = kept_catches
+    return result
+
+
+DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
+MAX_STROKES, MAX_POINTS = 300, 3000
+ROUTE_LIMIT_NOTICE = f"本图路线已满 {MAX_STROKES} 条，请先删除一些"
+
+
 def sanitize(raw):
     """把任意 JSON 内容整理成合法的用户数据；不合法的单项丢掉，不影响其他项。"""
     data = defaults()
     if not isinstance(raw, dict):
         return data
+    data["sweep"] = _clean_sweep(raw.get("sweep"))
     data["done"] = _clean_done(raw.get("done"))
     data["markers"] = _clean_markers(raw.get("markers"))
     filters = raw.get("filters")
@@ -270,6 +378,7 @@ class UserStore:
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
                    "done": self.data["done"], "markers": self.data["markers"],
                    "drawings": self.data["drawings"],
+                   "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]},
                    "explored": {region: encoded for region in REGIONS
                                 if (encoded := self.explore_grid(region).export())}}
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -280,7 +389,8 @@ class UserStore:
         return self.import_data(_read_json(path))
 
     def has_progress(self):
-        return (any(any(self.data[key].values()) for key in PROGRESS_KEYS)
+        return (bool(self.data["sweep"]["catches"])
+                or any(any(self.data[key].values()) for key in PROGRESS_KEYS)
                 or any(self.explore_grid(region).cells.any() for region in REGIONS))
 
     def import_data(self, raw, *, adopt_settings=False):
@@ -293,7 +403,7 @@ class UserStore:
         new_done = new_markers = 0
         self.import_routes_full = False
         if adopt_settings:
-            for key in incoming.keys() - set(PROGRESS_KEYS):
+            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep"}:
                 if key == "overlay":
                     self.data[key].update(incoming[key])
                 else:
@@ -322,6 +432,13 @@ class UserStore:
                     break
                 current.append(stroke)
                 existing.add(stroke["id"])
+        sweep = self.data["sweep"]
+        if adopt_settings:
+            for key in ("enabled", "visible", "mount_radius", "foot_radius"):
+                sweep[key] = incoming["sweep"][key]
+        ids = {entry["id"] for entry in sweep["catches"]}
+        sweep["catches"].extend(dict(entry, image="") for entry in incoming["sweep"]["catches"]
+                                if entry["id"] not in ids)
         self.save()
         explored = raw.get("explored")
         if isinstance(explored, dict):
