@@ -248,6 +248,8 @@ class MapWindow:
         body.pack(fill="both", expand=True)
         self.sidebar = ttk.Frame(body, width=round(290 * widgets.SCALE), padding=(8, 8, 8, 6))
         self.sidebar.pack_propagate(False)
+        self.done_key_notice = tk.StringVar()
+        self.overlay_key_notice = tk.StringVar()
         self.build_sidebar()
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
@@ -344,6 +346,19 @@ class MapWindow:
         self.nearby_label = ttk.Label(self.nearby_tab, style="Muted.TLabel")
         self.nearby_label.pack(anchor="w", pady=(0, 6))
         self.nearby_list = self.make_list(self.nearby_tab)
+        progress_row = ttk.Frame(self.marker_tab)
+        progress_row.pack(fill="x", pady=(0, 6))
+        Pill(progress_row, self.export_progress, "⇩ 导出进度", compact=True).pack(side="left")
+        Pill(progress_row, self.import_progress, "⇧ 导入进度", compact=True).pack(side="left", padx=4)
+        Pill(progress_row, lambda: self.search_migration(manual=True), "从旧版本导入",
+             compact=True).pack(side="left")
+        done_key_row = ttk.Frame(self.marker_tab)
+        done_key_row.pack(fill="x")
+        ttk.Label(done_key_row, text="标记完成快捷键").pack(side="left")
+        self.add_hotkey_button(done_key_row, "done_hotkey").pack(side="left", padx=6)
+        ttk.Label(self.marker_tab, textvariable=self.done_key_notice, style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(self.marker_tab, text="游戏里按它标记 20 米内最近的点；点按钮后按新组合可修改",
+                  style="Muted.TLabel", wraplength=250).pack(anchor="w", pady=(0, 8))
         self.add_marker_button = Pill(self.marker_tab, lambda: self.edit_marker(*self.center),
                                       "＋ 在视图中心添加标记", kind="primary")
         self.add_marker_button.pack(fill="x", pady=(0, 8))
@@ -362,12 +377,6 @@ class MapWindow:
         self.marker_list = self.make_list(self.marker_tab)
         ttk.Label(self.marker_tab, text="提示：在地图空白处右键也能添加", style="Muted.TLabel",
                   padding=(2, 6, 0, 0)).pack(anchor="w", side="bottom")
-        progress_row = ttk.Frame(self.marker_tab)
-        progress_row.pack(fill="x", side="bottom", pady=(8, 0))
-        Pill(progress_row, self.export_progress, "⇩ 导出进度", compact=True).pack(side="left")
-        Pill(progress_row, self.import_progress, "⇧ 导入进度", compact=True).pack(side="left", padx=4)
-        Pill(progress_row, lambda: self.search_migration(manual=True), "从旧版本导入",
-             compact=True).pack(side="left")
 
         card = tk.Frame(self.sidebar, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         card.pack(fill="x", pady=(8, 0))
@@ -772,8 +781,10 @@ class MapWindow:
         changed = {key: self.overlay.settings[key] for key in keys
                    if self.overlay.settings[key] != keys[key]}
         for key in changed:
-            self.hotkey_controls[key][2].stop()
-            self.hotkey_controls[key][0].update_label(changed[key])
+            buttons, _, binding = self.hotkey_control(key)
+            binding.stop()
+            for button in buttons:
+                button.update_label(changed[key])
         for key, combo in changed.items():
             self.apply_hotkey_combo(key, combo)
         self.explore_previous = None
@@ -1460,11 +1471,11 @@ class MapWindow:
         cfg = self.overlay.settings
         self.overlay_enabled = tk.BooleanVar(value=cfg["enabled"])
         self.overlay_excluded = tk.BooleanVar(value=cfg["exclude_capture"])
-        self.done_key_notice = tk.StringVar()
+        self.done_key_notice = getattr(self, "done_key_notice", None) or tk.StringVar()
         self.hotkey_capture = None
         self.overlay_opacity = tk.StringVar()
         self.overlay_zoom_text = tk.StringVar()
-        self.overlay_key_notice = tk.StringVar()
+        self.overlay_key_notice = getattr(self, "overlay_key_notice", None) or tk.StringVar()
         self.overlay_notice = tk.StringVar()
         self.overlay_banner = ttk.Label(self.root, textvariable=self.overlay_notice, style="Status.TLabel",
                                         wraplength=310, justify="left")
@@ -1510,21 +1521,13 @@ class MapWindow:
         label(line, "  开启后录屏 / 直播也看不到悬浮窗", muted=True).pack(side="left")
         self.hotkey_footer_button = Pill(row(), self.toggle_hotkey_footer, background=C.PANEL)
         self.hotkey_footer_button.pack(side="left")
-        self.hotkey_controls = {}
-        capture_tag = f"HotkeyCapture{card}"
-        card.bind_class(capture_tag, "<KeyPress>", self.capture_hotkey_event)
-        for title, key, notice, binding in (
-            ("开关快捷键", "hotkey", self.overlay_key_notice, self.hotkey),
-            ("标记完成快捷键", "done_hotkey", self.done_key_notice, self.done_hotkey),
+        for title, key, notice in (
+            ("开关快捷键", "hotkey", self.overlay_key_notice),
+            ("标记完成快捷键", "done_hotkey", self.done_key_notice),
         ):
             line = row()
             label(line, title).pack(side="left")
-            button = Pill(line, lambda name=key: self.begin_hotkey_capture(name),
-                          cfg[key], compact=True, background=C.PANEL)
-            button.pack(side="left", padx=6)
-            button.bindtags((capture_tag, *button.bindtags()))
-            button.bind("<FocusOut>", lambda _, name=key: self.cancel_hotkey_capture(name), add="+")
-            self.hotkey_controls[key] = button, notice, binding
+            self.add_hotkey_button(line, key, background=C.PANEL).pack(side="left", padx=6)
             label(card, variable=notice, muted=True).pack(anchor="w")
         Pill(card, self.close_overlay_card, "关闭", background=C.PANEL).pack(anchor="w", pady=(6, 0))
         self.sync_overlay_controls()
@@ -1607,18 +1610,40 @@ class MapWindow:
         cfg["hotkey_footer"] = not cfg["hotkey_footer"]
         self.overlay_changed()
 
-    def begin_hotkey_capture(self, key):
+    def hotkey_control(self, key):
+        """快捷键按钮可出现在多处（悬浮窗卡片、标记页），共用一条提示。"""
+        controls = self.__dict__.setdefault("hotkey_controls", {})
+        if key not in controls:
+            notice, binding = ((self.overlay_key_notice, self.hotkey) if key == "hotkey"
+                               else (self.done_key_notice, self.done_hotkey))
+            controls[key] = [], notice, binding
+        return controls[key]
+
+    def add_hotkey_button(self, parent, key, background=None):
+        tag = "HotkeyCapture"
+        if not getattr(self, "hotkey_tag_bound", False):
+            self.root.bind_class(tag, "<KeyPress>", self.capture_hotkey_event)
+            self.hotkey_tag_bound = True
+        kwargs = {"background": background} if background else {}
+        button = Pill(parent, lambda: self.begin_hotkey_capture(key, button),
+                      self.overlay.settings[key], compact=True, **kwargs)
+        button.bindtags((tag, *button.bindtags()))
+        button.bind("<FocusOut>", lambda _: self.cancel_hotkey_capture(key), add="+")
+        self.hotkey_control(key)[0].append(button)
+        return button
+
+    def begin_hotkey_capture(self, key, button=None):
         self.cancel_hotkey_capture()
         self.hotkey_capture = key
-        button, notice, _ = self.hotkey_controls[key]
+        buttons, notice, _ = self.hotkey_control(key)
         notice.set("请按下新的快捷键…")
-        button.focus_set()
+        (button or buttons[0]).focus_set()
 
     def cancel_hotkey_capture(self, key=None):
         active = self.hotkey_capture
         if active and (key is None or active == key):
             self.hotkey_capture = None
-            self.hotkey_controls[active][1].set("")
+            self.hotkey_control(active)[1].set("")
 
     def capture_hotkey_event(self, event):
         if self.hotkey_capture is None:
@@ -1631,7 +1656,7 @@ class MapWindow:
 
     def apply_hotkey_combo(self, key, combo):
         cfg = self.overlay.settings
-        button, notice, binding = self.hotkey_controls[key]
+        buttons, notice, binding = self.hotkey_control(key)
         if combo is None:
             notice.set("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
             return
@@ -1641,7 +1666,8 @@ class MapWindow:
             notice.set("快捷键被占用")
             return
         cfg[key] = combo
-        button.update_label(combo)
+        for button in buttons:
+            button.update_label(combo)
         notice.set("")
         self.overlay_changed()
 

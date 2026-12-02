@@ -306,7 +306,7 @@ async function paint() {
 
         key = hotkey.GlobalHotkey()
         button, notice = Mock(), Mock()
-        window = SimpleNamespace(hotkey_controls={"hotkey": (button, notice, key)},
+        window = SimpleNamespace(hotkey_control=lambda _: ([button], notice, key),
                                  overlay=SimpleNamespace(settings={"hotkey": "Ctrl+Alt+M",
                                                                    "done_hotkey": "Ctrl+Alt+D"}),
                                  overlay_changed=Mock())

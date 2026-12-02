@@ -76,7 +76,7 @@ class CompletionHotkeyTests(unittest.TestCase):
 
     def test_combo_validation_and_conflicts(self):
         button, notice, binding = Mock(), Mock(), Mock()
-        window = SimpleNamespace(hotkey_controls={"done_hotkey": (button, notice, binding)},
+        window = SimpleNamespace(hotkey_control=lambda _: ([button], notice, binding),
                                  hotkey_capture="done_hotkey", overlay_changed=Mock(),
                                  overlay=SimpleNamespace(settings={"hotkey": "Ctrl+Alt+M",
                                                                    "done_hotkey": "Ctrl+Alt+D"}))
