@@ -1,4 +1,4 @@
-﻿"""界面配色：深色 / 浅色两套调色板，运行时可切换。
+"""界面配色：深色 / 浅色两套调色板，运行时可切换。
 
 各模块用 `C.PANEL` 这种方式取色（不要 `from .theme import PANEL`，那样切换后拿不到新颜色）。
 切换时 `recolor()` 会把已创建的 Tk 控件和画布元素按“旧颜色 -> 新颜色”原地改色。
@@ -11,6 +11,7 @@ from tkinter import ttk
 PALETTES = {
     "dark": {
         "PANEL": "#1B2331", "TEXT": "#E8ECF3", "MUTED": "#9AA8BC", "ACCENT": "#EBC57A",
+        "EXPLORED": "#FFD978",
         "FIELD": "#131A26", "BORDER": "#2C3849", "STATUS": "#151C28", "CANVAS": "#161D28",
         "HOVER": "#243246", "SELECTED": "#2F4560", "SEGMENT_ON": "#3A3226", "ACCENT_TEXT": "#F5D08A",
         "ON": "#367F70", "OFF": "#48566A", "KNOB": "#E8ECF3",
@@ -24,6 +25,7 @@ PALETTES = {
     },
     "light": {
         "PANEL": "#F3F5F9", "TEXT": "#1D2533", "MUTED": "#5B687C", "ACCENT": "#C08A2B",
+        "EXPLORED": "#FFC94D",
         "FIELD": "#FFFFFF", "BORDER": "#D3DAE4", "STATUS": "#E9EDF3", "CANVAS": "#E4E9EF",
         "HOVER": "#EDF2F8", "SELECTED": "#D8E5F4", "SEGMENT_ON": "#F7E9CC", "ACCENT_TEXT": "#7A520E",
         "ON": "#3F9E86", "OFF": "#C4CDD9", "KNOB": "#FFFFFF",

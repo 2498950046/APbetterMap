@@ -9,7 +9,8 @@ import shutil
 import tempfile
 import uuid
 
-from .mapdata import ROOT
+from .mapdata import REGIONS, ROOT
+from .explore import ExploreGrid
 from .hotkey import parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
@@ -33,7 +34,7 @@ def defaults():
     return {"done": {}, "markers": {}, "filters": {},
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
-            "main_topmost": False,
+            "main_topmost": False, "show_explored": True, "explore_paused": False,
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
@@ -103,7 +104,7 @@ def sanitize(raw):
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
-    for key in ("collapsed", "hide_done", "main_topmost"):
+    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused"):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
     if raw.get("theme") in ("dark", "light"):
@@ -147,6 +148,7 @@ def _read_json(path):
 
 class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
+        self.explored = {}
         self.path = Path(path)
         self.backup = self.path.with_name(self.path.name + ".bak")
         self.notice = ""  # 启动时若发生过恢复，这里给界面一句中文提示
@@ -222,10 +224,19 @@ class UserStore:
         return entry
 
     # —— 进度导出 / 导入 ——
+    def explore_grid(self, region):
+        if region not in REGIONS:
+            raise ValueError("unknown coverage region")
+        if region not in self.explored:
+            self.explored[region] = ExploreGrid(self.path.parent / "explored" / f"{region}.png")
+        return self.explored[region]
+
     def export_to(self, path):
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
                    "done": self.data["done"], "markers": self.data["markers"],
-                   "drawings": self.data["drawings"]}
+                   "drawings": self.data["drawings"],
+                   "explored": {region: encoded for region in REGIONS
+                                if (encoded := self.explore_grid(region).export())}}
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return sum(map(len, self.data["done"].values())), sum(map(len, self.data["markers"].values()))
 
@@ -256,4 +267,12 @@ class UserStore:
             existing = {stroke["id"] for stroke in current}
             current.extend(stroke for stroke in strokes if stroke["id"] not in existing)
         self.save()
+        explored = raw.get("explored")
+        if isinstance(explored, dict):
+            for region in REGIONS.keys() & explored.keys():
+                grid = self.explore_grid(region)
+                version = grid.version
+                grid.merge(explored[region])
+                if grid.version != version:
+                    grid.save()
         return new_done, new_markers

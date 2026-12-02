@@ -9,6 +9,7 @@ import tkinter as tk
 from PIL import Image, ImageTk
 
 from . import capture
+from .explore import tint_image
 from .mapdata import REGIONS
 from .render import pin, player_marker, screen_point, viewport_image
 from .theme import C
@@ -75,6 +76,7 @@ class OverlayWindow:
         self.editing = self.shown = False
         self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
         self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
+        self.coverage = lambda region: (None, None)
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
         self.overlap = self.affinity_error = False
@@ -330,7 +332,8 @@ class OverlayWindow:
         region, center, heading = self.last_fix or (None, None, None)
         data = maps.get(region)
         zoom = self.settings["zoom"]
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name)
+        coverage_version, cells = self.coverage(region)
+        crop_key = (region, center, zoom, width, height, id(data), revision, C.name, coverage_version)
         key = crop_key, heading, stale
         if key == self.draw_key or now < self.next_draw:
             return
@@ -339,7 +342,9 @@ class OverlayWindow:
             if data is not None:
                 crop = viewport_image(data, center, zoom, width, height)
                 if crop:
-                    self.base.paste(crop[0], crop[1:])
+                    image, x, y = crop
+                    tint_image(image, cells, center, zoom, width, height, (x, y), C.EXPLORED)
+                    self.base.paste(image, (x, y))
                 draw_lines(self.base, self.lines(region), center, zoom, width, height)
                 points, done = pins(region, center, zoom, width, height)
                 for p in points:

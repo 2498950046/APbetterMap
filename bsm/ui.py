@@ -15,6 +15,7 @@ from PIL import ImageTk
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
+from .explore import SAVE_DELAY, playable_mask, scan_radius, tint_image
 from .hotkey import parse_hotkey
 from .mapdata import REGIONS, SIZE
 from .overlay import OverlayWindow, WARNING
@@ -59,9 +60,17 @@ class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
+        self.explore_previous = None
+        self.explore_published = {}
+        self.explore_radii = {}
+        self.explore_playable = {}
+        self.explore_info_key = self.explore_draw_key = None
+        self.explore_next_publish = 0
+        self.explore_confirm = None
         self.hotkey = hotkey
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
+        self.overlay.coverage = self.visible_coverage
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
         self.draw_mode = None          # None / "pen" / "eraser"：画线模式
@@ -260,6 +269,19 @@ class MapWindow:
         self.current_tab = None
 
         self.hide_done = tk.BooleanVar(value=self.store.data["hide_done"])
+        explore_actions = ttk.Frame(self.layers)
+        explore_actions.pack(fill="x")
+        self.explore_show = Pill(explore_actions, lambda: self.toggle_explore("show_explored"),
+                                 "显示已扫区域", compact=True)
+        self.explore_show.pack(side="left", padx=(0, 5))
+        self.explore_pause = Pill(explore_actions, lambda: self.toggle_explore("explore_paused"),
+                                  "暂停扫图", compact=True)
+        self.explore_pause.pack(side="left")
+        self.sync_explore_buttons()
+        self.explore_info = ttk.Label(self.layers, style="Muted.TLabel", wraplength=250)
+        self.explore_info.pack(anchor="w", pady=(4, 2))
+        self.explore_clear = Pill(self.layers, self.reset_explore, "清空本图扫图记录", compact=True)
+        self.explore_clear.pack(anchor="w", pady=(0, 6))
         self.filters = DarkList(self.layers, self.click_filter, self.pin_image)
 
         self.query = tk.StringVar()
@@ -400,6 +422,111 @@ class MapWindow:
             self.select_point(None)
         self.layers_changed()
 
+    def sync_explore_buttons(self):
+        self.explore_show.update_label("显示已扫区域", self.store.data["show_explored"])
+        paused = self.store.data["explore_paused"]
+        self.explore_pause.update_label("继续扫图" if paused else "暂停扫图", paused)
+
+    def toggle_explore(self, key):
+        self.store.data[key] = not self.store.data[key]
+        if key == "explore_paused":
+            self.explore_previous = None
+        self.sync_explore_buttons()
+        self.schedule_save()
+        self.request_draw()
+
+    def visible_coverage(self, region):
+        if self.store.data["show_explored"]:
+            version, cells = self.explore_published.get(region, (None, None))
+            if cells is not None:
+                return version, cells
+        return None, None
+
+    def record_explore(self, fix, state):
+        if (self.store.data["explore_paused"] or state != "已定位" or not fix
+                or fix.region != self.region or self.choice not in ("auto", fix.region)):
+            self.explore_previous = None
+            return
+        now = perf_counter()
+        point = fix.x, fix.y
+        radius = self.explore_radii[fix.region] = scan_radius(fix.scale)
+        grid = self.store.explore_grid(fix.region)
+        previous = self.explore_previous
+        if previous and previous[0] == fix.region and now - previous[2] <= 2:
+            grid.mark_segment(previous[1], point, radius)
+        else:
+            grid.mark(*point, radius)
+        self.explore_previous = fix.region, point, now
+
+    def publish_explore(self, region):
+        grid = self.store.explore_grid(region)
+        version, previous = self.explore_published.get(region, (None, None))
+        if grid.version == version:
+            return
+        cells = grid.cells.copy() if grid.cells.any() else None
+        self.explore_published[region] = grid.version, cells
+        if (region == self.region and self.store.data["show_explored"]
+                and (cells is not None or previous is not None)):
+            self.request_draw()
+
+    def refresh_explore(self, now):
+        if self.explore_confirm and now > self.explore_confirm[1]:
+            self.cancel_explore_reset()
+        if now < self.explore_next_publish:
+            return
+        self.explore_next_publish = now + 1
+        self.store.explore_grid(self.region)
+        for region in self.store.explored:
+            self.publish_explore(region)
+        self.refresh_explore_info()
+        self.save_explore(now)
+
+    def refresh_explore_info(self):
+        region = self.region
+        grid = self.store.explore_grid(region)
+        index = self.pois.get(region)
+        radius_m = round(self.explore_radii.get(region, scan_radius()) * METERS_PER_PIXEL[region])
+        key = region, grid.version, index, radius_m
+        if self.explore_info_key == key:
+            return
+        self.explore_info_key = key
+        fraction = None
+        if index is not None:
+            if region not in self.explore_playable:
+                self.explore_playable[region] = playable_mask(index.points)
+            fraction = grid.fraction(self.explore_playable[region])
+        percent = "—" if fraction is None else f"{fraction:.0%}"
+        self.explore_info.configure(text=f"已扫 {percent}（{REGIONS[region]}） · 扫描半径约 {radius_m} 米")
+
+    def cancel_explore_reset(self):
+        self.explore_confirm = None
+        self.explore_clear.update_label("清空本图扫图记录")
+
+    def reset_explore(self):
+        now = perf_counter()
+        if not self.explore_confirm or self.explore_confirm[0] != self.region or now > self.explore_confirm[1]:
+            self.explore_confirm = self.region, now + 5
+            self.explore_clear.update_label("再点一次确认")
+            return
+        self.cancel_explore_reset()
+        self.explore_previous = None
+        grid = self.store.explore_grid(self.region)
+        grid.reset()
+        self.publish_explore(self.region)
+        self.refresh_explore_info()
+        self.save_explore(now, self.region)
+
+    def save_explore(self, now, force_region=None):
+        for region, grid in self.store.explored.items():
+            if grid.save_due is None or (force_region not in ("all", region) and now < grid.save_due):
+                continue
+            try:
+                grid.save()
+            except OSError:
+                grid.save_due = now + SAVE_DELAY
+                logging.exception("保存扫图记录失败：%s", region)
+                self.status.set("保存扫图记录失败")
+
     def layers_changed(self):
         self.overlay_revision += 1
         self.lan_dirty = True
@@ -440,6 +567,9 @@ class MapWindow:
             return
         self.refresh_extras()
         self.layers_changed()
+        for region in self.store.explored:
+            self.publish_explore(region)
+        self.refresh_explore_info()
         self.select_point(None)
         self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
 
@@ -739,6 +869,7 @@ class MapWindow:
         self.generation += 1
         self.worker.selection.put((self.generation, None if self.choice == "auto" else self.choice))
         self.trail.clear()
+        self.explore_previous = None
         self.fix = self.heading = self.preview_zoom = None
         if self.follow:
             self.center = (SIZE/2, SIZE/2)
@@ -753,6 +884,9 @@ class MapWindow:
         if self.region != region:
             self.swap_region_zoom(self.region, region)
             self.region = region
+            self.explore_previous = None
+            self.cancel_explore_reset()
+            self.refresh_explore_info()
             self.center = (SIZE/2, SIZE/2)
             self.trail.clear()
             self.cancel_marker()
@@ -1459,6 +1593,8 @@ class MapWindow:
                     self.request_draw()
                 elif event == "pois":
                     self.pois = payload
+                    self.explore_playable.clear()
+                    self.explore_info_key = None
                     self.refresh_extras()
                     self.dirty_layers = True
                     self.request_draw()
@@ -1487,6 +1623,7 @@ class MapWindow:
                         self.preview_zoom = self.zoom
                         self.trail.clear()
                     self.fix, self.heading = fix, heading
+                    self.record_explore(fix, state)
                     if fix and self.follow:
                         self.preview_zoom = None
                     level = "ok" if state == "已定位" else (
@@ -1504,6 +1641,7 @@ class MapWindow:
                     else:
                         self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
+            self.refresh_explore(now)
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -1536,7 +1674,8 @@ class MapWindow:
             self.map_cache = None
             return
         margin = 72
-        key = data, width, height, zoom
+        version, cells = self.visible_coverage(self.region)
+        key = data, width, height, zoom, self.region, version, C.name
         cached = self.map_cache
         if cached and cached[0] == key:
             dx = (cached[1][0]-self.center[0])*zoom
@@ -1547,6 +1686,7 @@ class MapWindow:
         visible = viewport_image(data, self.center, zoom, width+margin*2, height+margin*2)
         if visible:
             image, x, y = visible
+            tint_image(image, cells, self.center, zoom, width+margin*2, height+margin*2, (x, y), C.EXPLORED)
             self.map_photo = ImageTk.PhotoImage(image, master=self.root)
             c.itemconfigure(self.map_item, image=self.map_photo)
             c.coords(self.map_item, x-margin, y-margin)
@@ -1568,8 +1708,10 @@ class MapWindow:
         zoom = self.view_zoom()
         view = self.region, self.center, zoom, width, height
         changed_view = view != self.marker_view
-        if changed_view:
+        coverage_key = self.visible_coverage(self.region)[0], C.name
+        if changed_view or coverage_key != self.explore_draw_key:
             self.draw_map(self.maps.get(self.region), width, height, zoom)
+            self.explore_draw_key = coverage_key
 
         def screen(x, y):
             return screen_point(x, y, self.center, zoom, width, height)
@@ -1852,6 +1994,7 @@ class MapWindow:
         if self.save_pending is not None:
             self.root.after_cancel(self.save_pending)
         self.flush_store()
+        self.save_explore(perf_counter(), "all")
         try:
             save({**self.settings, "geometry": self.root.geometry(),
                   "zoom": round(self.zoom, 4), "region": self.choice})
