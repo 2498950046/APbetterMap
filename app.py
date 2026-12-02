@@ -94,9 +94,30 @@ class LiveWorker:
         self.events.put(("pois", points))
 
     def load_maps(self):
-        maps = {region: MapData(region) for region in build_maps(status=self.status)}
-        self.events.put(("maps", maps))
-        self.publish_pois(maps)
+        """逐个区域准备地图：先上次所在的区域，准备好一个就立刻显示，不必等三张都好。"""
+        from bsm.mapdata import REGIONS, cache_paths
+        first = self.region or getattr(self, "prefer", None)
+        order = sorted(REGIONS, key=lambda region: region != first)
+        cache = ROOT / "maps" / "cache"
+        maps, points = {}, {}
+        for i, region in enumerate(order, 1):
+            name = REGIONS[region]
+            cold = not all(path.is_file() for path in cache_paths(cache, region, 2))
+            self.events.put(("loading", f"正在生成地图缓存 {i}/{len(order)}：{name}"
+                                        "（首次打开需要十几秒，以后会很快）" if cold
+                             else f"正在读取地图 {i}/{len(order)}：{name}"))
+            for available in build_maps(regions=[region]):
+                maps[available] = MapData(available)
+            if region not in maps:
+                continue
+            self.events.put(("maps", dict(maps)))
+            if (ROOT / "maps" / "poi" / FILES[region]).is_file():
+                try:
+                    points[region] = POIIndex.load(region)
+                except (OSError, ValueError, KeyError):
+                    logging.exception("区域 %s 的点位载入失败", region)
+                self.events.put(("pois", dict(points)))
+        self.events.put(("loading", None))
         return maps
 
     def refresh_assets(self):
@@ -326,6 +347,7 @@ def main():
             root.iconbitmap(default=str(icon))
         worker = LiveWorker(float(settings["hz"]),
                             None if settings["region"] == "auto" else settings["region"])
+        worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
         window = MapWindow(root, settings, worker, make_lan, hotkey)
         window.show(previous)
         hotkey.start(window.overlay.settings["hotkey"])

@@ -88,12 +88,12 @@ def _drop_full_resolution(cache, region):
         path.unlink(missing_ok=True)
 
 
-def build_maps(root=ROOT / "maps", status=None):
+def build_maps(root=ROOT / "maps", status=None, regions=None):
     ensure_native_tiles(root)
     cache = root / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     available = []
-    for region in REGIONS:
+    for region in (regions or REGIONS):
         tiles = tile_paths(root, region)
         if not tiles:
             continue

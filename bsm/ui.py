@@ -860,6 +860,29 @@ class MapWindow:
         self.update_link.configure(text=f"🆕 有新版本 {release['tag']}，点此下载")
         self.update_link.pack(side="right", padx=(0, 6))
 
+    def show_loading(self, text):
+        """地图中央的加载卡片：首次打开生成缓存时让人知道软件在干什么。"""
+        card = getattr(self, "loading_card", None)
+        if text is None:
+            if card is not None:
+                card.place_forget()
+            return
+        if card is None:
+            card = self.loading_card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
+                                                highlightbackground=C.BORDER, padx=18, pady=14)
+            tk.Label(card, text="正在准备地图…", bg=C.PANEL, fg=C.TEXT,
+                     font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+            self.loading_text = tk.Label(card, bg=C.PANEL, fg=C.MUTED, justify="left",
+                                         font=("Microsoft YaHei UI", 10), wraplength=360)
+            self.loading_text.pack(anchor="w", pady=(6, 0))
+        self.loading_text.configure(text=text)
+        # 地图已经有一张能显示了，就把卡片挪到角落，不挡地图
+        if self.maps:
+            card.place(relx=1, rely=1, x=-12, y=-12, anchor="se")
+        else:
+            card.place(relx=.5, rely=.5, anchor="center")
+        card.lift()
+
     def callback_error(self, error_type, error, traceback):
         logging.error("界面错误", exc_info=(error_type, error, traceback))
         self.status.set("界面错误，请查看日志")
@@ -1600,6 +1623,8 @@ class MapWindow:
                     self.request_draw()
                 elif event == "status":
                     self.status.set(payload)
+                elif event == "loading":
+                    self.show_loading(payload)
                 elif event == "frame":
                     generation, fix, state, elapsed, fps, heading = payload
                     if generation != self.generation:
@@ -1997,7 +2022,7 @@ class MapWindow:
         self.save_explore(perf_counter(), "all")
         try:
             save({**self.settings, "geometry": self.root.geometry(),
-                  "zoom": round(self.zoom, 4), "region": self.choice})
+                  "zoom": round(self.zoom, 4), "region": self.choice, "last_region": self.region})
         except OSError:
             logging.exception("保存设置失败")
         self.worker.stop.set()
