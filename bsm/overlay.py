@@ -5,11 +5,13 @@ from ctypes import wintypes as w
 import logging
 from time import perf_counter
 import tkinter as tk
+from tkinter import font
 
 from PIL import Image, ImageTk
 
 from . import capture
 from .explore import tint_image
+from .hotkey import hotkey_hint
 from .mapdata import REGIONS
 from .render import pin, player_marker, screen_point, viewport_image
 from .theme import C
@@ -88,6 +90,8 @@ class OverlayWindow:
         self.draw_key = self.crop_key = self.chrome_key = None
         self.next_draw = 0
         self.toast = None
+        self.hotkey_hint_until = 0
+        self.shown_game = None
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
@@ -104,6 +108,9 @@ class OverlayWindow:
         self.hint_bg = canvas.create_rectangle(0, 0, 0, 0, width=0)
         self.hint = canvas.create_text(0, 0, anchor="sw", justify="left", font=("Microsoft YaHei UI", 9))
         self.grip = canvas.create_line(0, 0, 0, 0, width=2)
+        self.keys_bg = canvas.create_rectangle(0, 0, 0, 0, width=0)
+        self.keys_font = font.Font(canvas, family="Microsoft YaHei UI", size=8)
+        self.keys_text = canvas.create_text(0, 0, anchor="sw", font=self.keys_font)
 
         self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
         self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
@@ -199,6 +206,7 @@ class OverlayWindow:
         if self.shown:
             capture.show_window(self.hwnd, 0)
             self.shown = False
+            self.shown_game = None
         self.drag = None
         self.wheel_delta = 0
 
@@ -286,7 +294,10 @@ class OverlayWindow:
                     self.affinity_error = not self.set_affinity(self.hwnd, 0x11)
                     self.overlap = intersects_roi(rect, roi) and self.affinity_error
             self.rect, self.shown = rect, True
-        self.draw_chrome(*rect[2:], fix is None)
+        if self.shown_game != hwnd:
+            self.shown_game = hwnd
+            self.hotkey_hint_until = now + 5
+        self.draw_chrome(*rect[2:], fix is None, self.shortcut_reminder(now))
         self.draw(now, *rect[2:], fix is None, maps, pins, revision)
 
         self.draw_toast(now, *rect[2:])
@@ -322,9 +333,15 @@ class OverlayWindow:
                     self.window.destroy()
                 self.hwnd = self.window = None
 
-    def draw_chrome(self, width, height, stale):
+    def shortcut_reminder(self, now):
+        if self.shown and (now < self.hotkey_hint_until or self.settings["hotkey_footer"]):
+            return hotkey_hint(self.settings), now < self.hotkey_hint_until
+        return "", False
+
+    def draw_chrome(self, width, height, stale, reminder):
         region = self.last_fix[0] if self.last_fix else None
-        key = width, height, region, stale, self.editing, self.overlap, C.name, self.settings["hotkey"]
+        key = (width, height, region, stale, self.editing, self.overlap, C.name,
+               self.settings["hotkey"], reminder)
         if key == self.chrome_key:
             return
         self.chrome_key = key
@@ -340,14 +357,27 @@ class OverlayWindow:
         canvas.itemconfigure(self.status, text=status, fill=C.TEXT)
         hint = ""
         if self.editing:
-            hint = f"拖动调整 · 滚轮调透明度 · 再按 Ctrl+Alt+{self.settings['hotkey']} 或点「锁定」完成"
+            hint = f"拖动调整 · 滚轮调透明度 · 再按 {self.settings['hotkey']} 或点「锁定」完成"
         if self.overlap:
             hint = "\n".join(filter(None, (hint, WARNING)))
-        canvas.coords(self.hint, 8, height-18)
+        text, transient = reminder
+        if text:
+            self.keys_font.configure(size=8)
+            measured = self.keys_font.measure(text)
+            if measured > width-16:
+                pixels = self.keys_font.metrics("ascent") + self.keys_font.metrics("descent")
+                size = max(8, int(pixels * (width-16) / measured) - 2)
+                self.keys_font.configure(size=-size)
+        canvas.coords(self.keys_text, 8, height-5)
+        canvas.itemconfigure(self.keys_text, text=text, width=max(1, width-16),
+                             fill=C.TEXT if transient else C.MUTED)
+        footer_top = canvas.bbox(self.keys_text)[1] - 4 if text else height
+        canvas.coords(self.hint, 8, min(height-18, footer_top))
         canvas.itemconfigure(self.hint, text=hint, width=max(1, width-16), fill=C.ACCENT_TEXT)
         canvas.coords(self.grip, width-18, height-5, width-5, height-18, width-5, height-5, width-18, height-5)
         canvas.itemconfigure(self.grip, fill=C.ACCENT, state="normal" if self.editing else "hidden")
-        for label, background in ((self.status, self.status_bg), (self.hint, self.hint_bg)):
+        for label, background in ((self.status, self.status_bg), (self.hint, self.hint_bg),
+                                  (self.keys_text, self.keys_bg)):
             if canvas.itemcget(label, "text"):
                 x1, y1, x2, y2 = canvas.bbox(label)
                 canvas.coords(background, x1-3, y1-1, x2+3, y2+1)

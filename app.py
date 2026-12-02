@@ -219,16 +219,17 @@ class LiveWorker:
                 self.status("正在校准小地图")
 
             try:
+                previous_circle = capture.circle
                 frame, capture_state = capture.grab(start, show_calibration)
             except Exception:
                 if previous_state != "抓屏失败":
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
+            if capture.circle != previous_circle or snapshot[0] != previous_window[0]:
+                tracker = Tracker(matcher, tracker.region)
+                epoch += 1
             if snapshot != previous_window:
-                if snapshot[0] != previous_window[0]:
-                    tracker = Tracker(matcher, tracker.region)
-                    epoch += 1
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
             was_visible = tracker.visible

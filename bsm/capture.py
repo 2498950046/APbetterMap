@@ -9,7 +9,8 @@ import sys
 
 import numpy as np
 
-from .calibrate import clipped_roi, detect_minimap, pad_roi, plausible, roi_bounds, search_size
+from .calibrate import (calibrate_minimap, clipped_roi, pad_roi, plausible,
+                        prior_circle, prior_distance, roi_bounds, search_size)
 from .config import load, save_calibration
 
 REFERENCE_ROI = (40, 20, 350, 310)
@@ -160,9 +161,11 @@ class Capture:
         self.hwnd = None
         self.next_find = 0
         self.next_calibration = 0
-        self.invisible_since = None
+        self.last_good = 0
         self.client_key = None
         self.circle = None
+        self.check_cache = False
+        self.logged_calibration = None
         self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
 
@@ -174,10 +177,31 @@ class Capture:
         return self._window_snapshot
 
     def report(self, state, now):
-        if state != "小地图不可见" or foreground() != self.hwnd:
-            self.invisible_since = None
-        elif self.invisible_since is None:
-            self.invisible_since = now
+        if self.client_key is None:
+            return
+        if state == "已定位" or state.startswith("跟踪中"):
+            self.last_good = now
+        if state == "已定位" and self.circle is not None:
+            _, width, height = self.client_key
+            self._save_calibration(f"{width}x{height}")
+
+    def _save_calibration(self, size):
+        if self.calibration.get(size) == list(self.circle):
+            return
+        try:
+            save_calibration(size, self.circle)
+        except OSError:
+            logging.exception("保存小地图校准失败")
+        else:
+            self.calibration[size] = list(self.circle)
+
+    def _use_circle(self, size, circle, source):
+        self.circle = circle
+        previous = self.logged_calibration
+        if (previous is None or previous[:2] != (size, source)
+                or max(abs(a-b) for a, b in zip(previous[2], circle)) > 2):
+            logging.info("小地图校准: %s %s -> 中心(%.0f,%.0f) 半径%.0f", size, source, *circle)
+            self.logged_calibration = size, source, circle
 
     def _grab(self, roi):
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
@@ -187,16 +211,13 @@ class Capture:
         if min(sw, sh) < 20:
             return
         frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
-        detection = detect_minimap(frame, (width, height))
+        cached = self.circle if self.check_cache else None
+        detection, source = calibrate_minimap(frame, (width, height), cached)
+        self.check_cache = False
         if detection is not None:
-            self.circle = detection[:3]
-            if self.calibration.get(size) != list(self.circle):
-                self.calibration[size] = list(self.circle)
-                try:
-                    save_calibration(size, self.circle)
-                except OSError:
-                    logging.exception("保存小地图校准失败")
-            logging.info("小地图校准: %s -> 中心(%.0f,%.0f) 半径%.0f", size, *self.circle)
+            self._use_circle(size, detection[:3], source)
+            if prior_distance(self.circle, prior_circle(width, height)) <= .05:
+                self._save_calibration(size)
 
     def grab(self, now, calibrating=lambda: None):
         if now >= self.next_find:
@@ -212,7 +233,9 @@ class Capture:
         size = f"{width}x{height}"
         if key != self.client_key:
             self.client_key = key
-            self.invisible_since = None
+            self.last_good = now
+            self.check_cache = False
+            self.logged_calibration = None
             cached = self.calibration.get(size)
             self.circle = None
             if (isinstance(cached, list) and len(cached) == 3
@@ -220,8 +243,12 @@ class Capture:
                 x, y, r = cached
                 if plausible(x, y, r, height) and r <= x < width-r and r <= y < height-r:
                     self.circle = tuple(cached)
-        stale = self.invisible_since is not None and now-self.invisible_since > 5
-        if now >= self.next_calibration and (self.circle is None or stale) and foreground() == self.hwnd:
+                    self.check_cache = prior_distance(self.circle, prior_circle(width, height)) > .05
+                    if not self.check_cache:
+                        self._use_circle(size, self.circle, "cache")
+        stale = now-self.last_good > 6
+        if (now >= self.next_calibration and (self.circle is None or self.check_cache or stale)
+                and foreground() == self.hwnd):
             self.next_calibration = now + 3
             calibrating()
             self._calibrate(*client, size)

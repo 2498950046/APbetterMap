@@ -11,7 +11,7 @@ import uuid
 
 from .mapdata import REGIONS, ROOT
 from .explore import ExploreGrid
-from .hotkey import parse_hotkey
+from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
 EXPORT_KIND = "APbetterMap-progress"
@@ -27,7 +27,8 @@ def _stamp():
 
 def overlay_defaults():
     return {"enabled": False, "x": .025, "y": .32, "w": 0, "h": 0,
-            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M", "done_hotkey": "D"}
+            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey_footer": False,
+            "hotkey": DEFAULT_OVERLAY_KEY, "done_hotkey": DEFAULT_DONE_KEY}
 
 
 def defaults():
@@ -127,7 +128,7 @@ def sanitize(raw):
     overlay = raw.get("overlay")
     if isinstance(overlay, dict):
         target = data["overlay"]
-        for key in ("enabled", "exclude_capture"):
+        for key in ("enabled", "exclude_capture", "hotkey_footer"):
             if isinstance(overlay.get(key), bool):
                 target[key] = overlay[key]
         for key, low, high in (("x", 0, 1), ("y", 0, 1), ("opacity", .3, 1), ("zoom", .08, 5)):
@@ -139,9 +140,9 @@ def sanitize(raw):
             if type(value) is int and value > 0:
                 target[key] = min(600, max(160, value))
         target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
-        letter = parse_hotkey(overlay.get("done_hotkey")) or target["done_hotkey"]
-        target["done_hotkey"] = letter if letter != target["hotkey"] else (
-            "M" if target["hotkey"] == "D" else "D")
+        combo = parse_hotkey(overlay.get("done_hotkey")) or DEFAULT_DONE_KEY
+        target["done_hotkey"] = combo if combo != target["hotkey"] else (
+            DEFAULT_OVERLAY_KEY if target["hotkey"] == DEFAULT_DONE_KEY else DEFAULT_DONE_KEY)
     data["drawings"] = _clean_drawings(raw.get("drawings"))
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):

@@ -2,10 +2,10 @@ import sys
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from bsm import capture
-from bsm.hotkey import parse_hotkey
+from bsm.hotkey import event_hotkey, parse_hotkey
 from bsm.overlay import (LAYERED, NOACTIVATE, TOOLWINDOW, TOPMOST, TRANSPARENT,
                          OverlayWindow, clamp_rect, intersects_roi, overlay_style,
                          relative_to_screen, screen_to_relative)
@@ -35,9 +35,39 @@ class OverlayMathTests(unittest.TestCase):
         base = TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE | 0x100
         self.assertEqual(overlay_style(0x100, False), base | TRANSPARENT)
         self.assertEqual(overlay_style(base | TRANSPARENT, True), base)
-        self.assertEqual(parse_hotkey(" m "), "M")
-        for value in (None, 4, "", "MM", "È", "1", "ß"):
+        self.assertEqual(parse_hotkey(" m "), "Ctrl+Alt+M")
+        self.assertEqual(parse_hotkey(" shift + ALT + ctrl + f12 "), "Ctrl+Alt+Shift+F12")
+        for value in (None, 4, "", "MM", "È", "1", "ß", "Shift+M", "Ctrl+Ctrl+M",
+                      "Ctrl+F13", "Alt++6", "Win+Ctrl+6"):
             self.assertIsNone(parse_hotkey(value))
+        self.assertEqual(event_hotkey(ord("2"), 0x5), "Ctrl+Shift+2")
+        self.assertEqual(event_hotkey(0x70, 0x20000), "Alt+F1")
+        self.assertIsNone(event_hotkey(ord("M"), 0))
+        self.assertEqual(event_hotkey(ord("D"), 0x4 | 0x8), "Ctrl+D")  # NumLock on
+
+    def test_shortcut_reminder_on_show_and_expiry(self):
+        overlay = OverlayWindow(None, {**overlay_defaults(), "enabled": True}, Mock())
+        overlay.hwnd, overlay.window = 2, Mock()
+        overlay.position = Mock(return_value=True)
+        overlay.set_affinity = Mock(return_value=True)
+        overlay.draw_chrome, overlay.draw, overlay.draw_toast = Mock(), Mock(), Mock()
+        client = (0, 0, 2560, 1440)
+        hint = "Ctrl+Alt+M 悬浮窗 · Ctrl+Alt+D 标记完成"
+        with (patch.object(capture, "window_client", return_value=client),
+              patch.object(capture, "foreground", return_value=1),
+              patch.object(capture, "show_window")):
+            def update(now, hwnd=1):
+                overlay.update(now, (hwnd, client, None), None, None, {}, Mock(), 0)
+                return overlay.draw_chrome.call_args.args[-1]
+
+            self.assertEqual(update(1), (hint, True))
+            self.assertEqual(update(6), ("", False))
+            overlay.settings["hotkey_footer"] = True
+            self.assertEqual(update(7), (hint, False))
+            overlay.preview = True
+            self.assertEqual(update(8, hwnd=3), (hint, True))
+            overlay.hide()
+            self.assertEqual(update(14, hwnd=3), (hint, True))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows overlay")

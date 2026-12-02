@@ -74,33 +74,37 @@ class CompletionHotkeyTests(unittest.TestCase):
         self.assertEqual(MapWindow.done_space(window, SimpleNamespace(widget=object())), "break")
         window.toggle_selected.assert_called_once()
 
-    def test_letter_validation_and_conflicts(self):
-        window = SimpleNamespace(done_letter=Mock(), done_key_notice=Mock(),
-                                 done_hotkey=Mock(), overlay_changed=Mock(),
-                                 overlay=SimpleNamespace(settings={"hotkey": "M", "done_hotkey": "D"}))
-        for letter, notice in (("DD", "请输入一个英文字母"), (" m ", "快捷键被占用")):
-            window.done_letter.get.return_value = letter
-            MapWindow.apply_done_key(window)
-            window.done_key_notice.set.assert_called_with(notice)
-        window.done_hotkey.start.assert_not_called()
-        window.done_hotkey.start.return_value = False
-        window.done_letter.get.return_value = " k "
-        MapWindow.apply_done_key(window)
-        window.done_hotkey.start.assert_called_once_with("K")
-        window.done_letter.set.assert_called_with("D")
-        window.done_key_notice.set.assert_called_with("快捷键被占用")
-        self.assertEqual(window.overlay.settings["done_hotkey"], "D")
+    def test_combo_validation_and_conflicts(self):
+        button, notice, binding = Mock(), Mock(), Mock()
+        window = SimpleNamespace(hotkey_controls={"done_hotkey": (button, notice, binding)},
+                                 hotkey_capture="done_hotkey", overlay_changed=Mock(),
+                                 overlay=SimpleNamespace(settings={"hotkey": "Ctrl+Alt+M",
+                                                                   "done_hotkey": "Ctrl+Alt+D"}))
+        MapWindow.apply_hotkey_combo(window, "done_hotkey", None)
+        notice.set.assert_called_with("请使用 Ctrl 或 Alt 搭配字母、数字或 F1–F12")
+        MapWindow.apply_hotkey_combo(window, "done_hotkey", "Ctrl+Alt+M")
+        notice.set.assert_called_with("快捷键被占用")
+        binding.start.assert_not_called()
+        binding.start.return_value = False
+        MapWindow.apply_hotkey_combo(window, "done_hotkey", "Alt+Shift+F10")
+        binding.start.assert_called_once_with("Alt+Shift+F10")
+        button.update_label.assert_not_called()
+        notice.set.assert_called_with("快捷键被占用")
+        self.assertEqual(window.overlay.settings["done_hotkey"], "Ctrl+Alt+D")
         window.overlay_changed.assert_not_called()
-        window.done_hotkey.start.return_value = True
-        MapWindow.apply_done_key(window)
-        self.assertEqual(window.overlay.settings["done_hotkey"], "K")
+        binding.start.return_value = True
+        MapWindow.apply_hotkey_combo(window, "done_hotkey", "Alt+Shift+F10")
+        self.assertEqual(window.overlay.settings["done_hotkey"], "Alt+Shift+F10")
+        button.update_label.assert_called_once_with("Alt+Shift+F10")
         window.overlay_changed.assert_called_once()
 
-    def test_store_sanitizes_and_round_trips_letter(self):
-        for overlay, expected in (({"done_hotkey": "XX"}, "D"),
-                                  ({"done_hotkey": "m"}, "D"),
-                                  ({"hotkey": "D"}, "M"),
-                                  ({"done_hotkey": " k "}, "K")):
+    def test_store_sanitizes_and_round_trips_combos(self):
+        for overlay, expected in (({"done_hotkey": "XX"}, "Ctrl+Alt+D"),
+                                  ({"done_hotkey": "m"}, "Ctrl+Alt+D"),
+                                  ({"hotkey": "D"}, "Ctrl+Alt+M"),
+                                  ({"hotkey": "Shift+Alt+F12", "done_hotkey": "alt+shift+f12"}, "Ctrl+Alt+D"),
+                                  ({"done_hotkey": " k "}, "Ctrl+Alt+K"),
+                                  ({"done_hotkey": "shift+ctrl+2"}, "Ctrl+Shift+2")):
             with self.subTest(overlay=overlay), TemporaryDirectory() as directory:
                 path = Path(directory) / "user.json"
                 store = UserStore(path)

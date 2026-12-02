@@ -293,7 +293,7 @@ async function paint() {
         def bind(_, name, *args):
             return {
                 "PeekMessageW": lambda *a: None,
-                "RegisterHotKey": lambda _, __, ___, vk: calls.append(chr(vk)) or chr(vk) != "K",
+                "RegisterHotKey": lambda _, __, flags, vk: calls.append((flags, vk)) or vk != ord("K"),
                 "UnregisterHotKey": lambda *a: calls.append("unregister"),
                 "GetMessageW": lambda *a: queues[capture.thread_id()].get(timeout=3),
                 "PostThreadMessageW": lambda thread, *a: queues[thread].put(0),
@@ -305,24 +305,25 @@ async function paint() {
             return ident
 
         key = hotkey.GlobalHotkey()
-        window = SimpleNamespace(overlay_letter=Mock(), overlay_key_notice=Mock(), hotkey=key,
-                                 overlay=SimpleNamespace(settings={"hotkey": "M"}), overlay_changed=Mock())
+        button, notice = Mock(), Mock()
+        window = SimpleNamespace(hotkey_controls={"hotkey": (button, notice, key)},
+                                 overlay=SimpleNamespace(settings={"hotkey": "Ctrl+Alt+M",
+                                                                   "done_hotkey": "Ctrl+Alt+D"}),
+                                 overlay_changed=Mock())
         with patch.multiple(capture, bind=bind, thread_id=thread_id):
             try:
                 self.assertTrue(key.start("M"))
                 original = key.binding
-                window.overlay_letter.get.return_value = "K"
-                MapWindow.apply_overlay_key(window)
+                MapWindow.apply_hotkey_combo(window, "hotkey", "Ctrl+K")
                 self.assertIs(key.binding, original)
                 self.assertTrue(original.is_alive())
-                window.overlay_letter.set.assert_called_with("M")
-                window.overlay_key_notice.set.assert_called_with("快捷键被占用")
+                button.update_label.assert_not_called()
+                notice.set.assert_called_with("快捷键被占用")
                 window.overlay_changed.assert_not_called()
-                self.assertEqual(window.overlay.settings["hotkey"], "M")
-                window.overlay_letter.get.return_value = "J"
-                MapWindow.apply_overlay_key(window)
-                self.assertEqual(calls, ["M", "K", "J", "unregister"])
-                self.assertEqual(window.overlay.settings["hotkey"], "J")
+                self.assertEqual(window.overlay.settings["hotkey"], "Ctrl+Alt+M")
+                MapWindow.apply_hotkey_combo(window, "hotkey", "Alt+Shift+F12")
+                self.assertEqual(calls, [(0x4003, ord("M")), (0x4002, ord("K")), (0x4005, 0x7B), "unregister"])
+                self.assertEqual(window.overlay.settings["hotkey"], "Alt+Shift+F12")
                 window.overlay_changed.assert_called_once()
             finally:
                 key.stop()
