@@ -84,6 +84,8 @@ class Pill(tk.Canvas):
         self.label, self.on, self.hover = text, False, False
         self.compact = compact
         self.bind("<Configure>", lambda _: self.paint())
+        self.tip = None
+        self.tip_label = self.tip_job = None
         self.bind("<Enter>", lambda _: self.highlight(True))
         self.bind("<Leave>", lambda _: self.highlight(False))
         self.bind("<FocusIn>", lambda _: self.paint())
@@ -100,6 +102,28 @@ class Pill(tk.Canvas):
     def highlight(self, hovered):
         self.hover = hovered
         self.paint()
+        if self.tip_job is not None:
+            self.after_cancel(self.tip_job)
+            self.tip_job = None
+        if hovered and self.tip:
+            self.tip_job = self.after(350, self.show_tip)
+        elif self.tip_label is not None:
+            self.tip_label.destroy()
+            self.tip_label = None
+
+    def show_tip(self):
+        """悬停提示：贴在本窗口里的小标签（不新建窗口，不抢焦点）。"""
+        self.tip_job = None
+        top = self.winfo_toplevel()
+        label = self.tip_label = tk.Label(top, text=self.tip, bg=C.FIELD, fg=C.TEXT,
+                                          font=FONT, padx=6, pady=2, highlightthickness=1,
+                                          highlightbackground=C.BORDER)
+        x = self.winfo_rootx() - top.winfo_rootx() + self.winfo_width() // 2
+        y = self.winfo_rooty() - top.winfo_rooty() + self.winfo_height() + 4
+        label.update_idletasks()
+        x = min(max(4, x - label.winfo_reqwidth() // 2), top.winfo_width() - label.winfo_reqwidth() - 4)
+        label.place(x=x, y=y)
+        label.lift()
 
     def paint(self):
         width = self.winfo_width()

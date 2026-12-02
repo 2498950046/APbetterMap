@@ -162,11 +162,12 @@ class MapWindow:
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
         appearance = ttk.Frame(top)
-        Pill(appearance, lambda: self.toggle_quick_card("save"), "💾 存档",
-             compact=True).pack(side="left", padx=(0, 4))
-        Pill(appearance, lambda: self.toggle_quick_card("keys"), "⌨ 快捷键",
-             compact=True).pack(side="left", padx=(0, 4))
-        self.lan_button = Pill(appearance, self.toggle_lan, "📱 手机", compact=True)
+        for icon, kind, tip in (("💾", "save", "存档：导出 / 导入进度"), ("⌨", "keys", "快捷键设置")):
+            button = Pill(appearance, lambda k=kind: self.toggle_quick_card(k), icon, compact=True)
+            button.tip = tip
+            button.pack(side="left", padx=(0, 4))
+        self.lan_button = Pill(appearance, self.toggle_lan, "📱", compact=True)
+        self.lan_button.tip = "手机查看（同一 Wi-Fi 下用手机浏览器打开）"
         self.lan_button.pack(side="left", padx=(0, 4))
         self.theme_button = Pill(appearance, self.toggle_theme, compact=True)
         self.theme_button.pack(side="left", padx=(0, 8))
@@ -174,9 +175,10 @@ class MapWindow:
         overlay_actions = ttk.Frame(top)
         self.overlay_button = Pill(overlay_actions, self.open_overlay_card, "🗗 悬浮窗", compact=True)
         self.overlay_button.pack(side="left", padx=(0, 4))
-        self.topmost_button = Pill(overlay_actions, self.toggle_topmost, "📌 置顶", compact=True)
+        self.topmost_button = Pill(overlay_actions, self.toggle_topmost, "📌", compact=True)
+        self.topmost_button.tip = "主窗口置顶"
         self.topmost_button.pack(side="left", padx=(0, 4))
-        self.topmost_button.update_label("📌 置顶", self.store.data["main_topmost"])
+        self.topmost_button.update_label("📌", self.store.data["main_topmost"])
         self.draw_button = Pill(overlay_actions, self.toggle_draw_mode, "✏ 画线", compact=True)
         self.draw_button.pack(side="left", padx=(0, 4))
         self.chip = StatusChip(top)
@@ -754,7 +756,7 @@ class MapWindow:
         if C.name != data["theme"]:
             self.toggle_theme()
         self.root.wm_attributes("-topmost", data["main_topmost"])
-        self.topmost_button.update_label("📌 置顶", data["main_topmost"])
+        self.topmost_button.update_label("📌", data["main_topmost"])
         target = self.settings["geometry"]
         if target != geometry and geometry_on_screen(target):
             try:
@@ -1239,7 +1241,8 @@ class MapWindow:
         self.request_draw()
 
     def update_theme_button(self):
-        self.theme_button.update_label("☀ 浅色" if C.name == "dark" else "☾ 深色")
+        self.theme_button.update_label("☀" if C.name == "dark" else "☾")
+        self.theme_button.tip = "切换到浅色" if C.name == "dark" else "切换到深色"
 
     def toggle_theme(self):
         """深色 / 浅色切换：调色板换掉后，把已有控件原地改色，不重建界面。"""
@@ -1721,7 +1724,7 @@ class MapWindow:
         enabled = not self.store.data["main_topmost"]
         self.root.wm_attributes("-topmost", enabled)
         self.store.data["main_topmost"] = enabled
-        self.topmost_button.update_label("📌 置顶", enabled)
+        self.topmost_button.update_label("📌", enabled)
         self.schedule_save()
 
     def poll_overlay(self, now):
@@ -1788,7 +1791,7 @@ class MapWindow:
         self.lan_status.set("")
         self.close_lan_card()
         self.lan_link_button.pack_forget()
-        self.lan_button.update_label("📱 手机")
+        self.lan_button.update_label("📱")
         self.store.data["lan"]["enabled"] = False
         self.schedule_save()
 
@@ -1870,12 +1873,12 @@ class MapWindow:
                 self.lan, self.lan_urls = future.result()
             except Exception:
                 logging.exception("开启手机同步失败")
-                self.lan_button.update_label("📱 手机")
+                self.lan_button.update_label("📱")
                 self.lan_status.set("· 手机同步启动失败")
                 if self.lan_show_card:
                     self.show_lan_links((), "手机同步启动失败")
             else:
-                self.lan_button.update_label("📱 手机", True)
+                self.lan_button.update_label("📱", True)
                 self.lan_link_button.pack(side="left", padx=(4, 0))
                 self.store.data["lan"] = {"enabled": True, "port": self.lan.port}
                 self.schedule_save()
