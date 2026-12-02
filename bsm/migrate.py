@@ -46,13 +46,17 @@ def _user_folders():
         yield Path(path) if path else Path.home() / name
 
 
+CLOUD_ONLY = 0x00040000 | 0x00400000  # FILE_ATTRIBUTE_RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+
+
 def _plain_stat(path, matches):
     try:
         info = path.lstat() if isinstance(path, Path) else path.stat(follow_symlinks=False)
         # Redirected Desktop may contain locally available OneDrive folders.
         if (matches(info.st_mode)
                 and getattr(info, "st_reparse_tag", 0) != stat.IO_REPARSE_TAG_MOUNT_POINT
-                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_OFFLINE):
+                # OneDrive「仅联机」占位文件一读就会去云端下载，扫描旧进度时跳过。
+                and not getattr(info, "st_file_attributes", 0) & (stat.FILE_ATTRIBUTE_OFFLINE | CLOUD_ONLY)):
             return info
     except OSError:
         pass

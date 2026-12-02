@@ -258,18 +258,20 @@ async function paint() {
         vote = locator.Fix("xysg", 100, 200, 1.74, .9, .2)
         hit = locator.Fix("xysg", 101, 202, 1.74, .75)
         newest = object()
-        for delay, local, accepted in ((2, hit, True), (2, None, False), (5.1, hit, False)):
+        for delay, local, accepted in ((2, hit, True), (2, None, False),
+                                       (5.1, hit, True), (10.1, hit, False)):
             with self.subTest(delay=delay, local=local):
                 worker = app.LiveWorker(5, None)
                 worker.stop = Mock()
                 worker.stop.is_set.side_effect = [False, False, True]
-                capture_mock = Mock(window_snapshot=(1, None, None))
+                capture_mock = Mock(window_snapshot=(1, None, None), client_key=None,
+                                    circle=None, circle_source="default", is_foreground=True, last_good=0)
                 capture_mock.grab.side_effect = [(object(), None), (newest, None)]
                 future = Future()
                 future.set_result((vote, delay * 1000))
                 executor = Mock()
                 executor.submit.return_value = future
-                matcher = Mock()
+                matcher = Mock(levels={"xysg": object()})
                 matcher.local.return_value = local
                 with (patch.object(locator, "minimap_visible", return_value=True),
                       patch.object(app, "estimate_heading", return_value=None),
@@ -281,7 +283,7 @@ async function paint() {
                     self.assertEqual(fix, hit)
                 else:
                     self.assertIsNone(fix)
-                if delay <= 5:
+                if delay <= 10:
                     self.assertIs(matcher.local.call_args.args[0], newest)
                 else:
                     matcher.local.assert_not_called()

@@ -32,10 +32,22 @@ def latest_release(timeout=8, opener=urlopen):
     request = Request(LATEST_API, headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT})
     with opener(request, timeout=timeout) as reply:
         payload = json.loads(reply.read(2_000_000).decode("utf-8"))
-    assets = [{"name": a.get("name", ""), "url": a.get("browser_download_url", ""), "size": int(a.get("size") or 0)}
-              for a in payload.get("assets", []) if isinstance(a, dict)]
-    return {"tag": str(payload.get("tag_name", "")), "page": str(payload.get("html_url") or RELEASES_PAGE),
-            "assets": assets}
+    if not isinstance(payload, dict):
+        raise ValueError("发布信息格式不正确")
+    assets = []
+    for a in payload.get("assets") or ():
+        if not isinstance(a, dict):
+            continue
+        try:
+            size = int(a.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        assets.append({"name": str(a.get("name", "")), "url": str(a.get("browser_download_url", "")), "size": size})
+    page = str(payload.get("html_url") or "")
+    # 只打开 GitHub 上的 https 链接（被劫持的网络/门户页返回别的地址时退回发布页）。
+    if not page.startswith(f"https://github.com/{REPO}/"):
+        page = RELEASES_PAGE
+    return {"tag": str(payload.get("tag_name", "")), "page": page, "assets": assets}
 
 
 def assets_bundle(release):

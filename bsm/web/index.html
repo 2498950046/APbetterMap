@@ -117,7 +117,8 @@ $("theme").onclick = () => {
 function screen(x, y) {
   return [(x - cx) * zoom + width / 2, (y - cy) * zoom + height / 2];
 }
-function minZoom() { return Math.min(.08, width / SIZE, height / SIZE); }
+// 页面在后台/旋转屏幕时画布尺寸可能为 0：缩放不能变成 0，否则之后的计算全成 NaN。
+function minZoom() { return Math.max(1e-4, Math.min(.08, width / SIZE, height / SIZE)); }
 function center(x, y) {
   cx = Math.max(0, Math.min(SIZE, x));
   cy = Math.max(0, Math.min(SIZE, y));
@@ -144,7 +145,8 @@ let sweep = null, sweepRequest = 0;
 let showExplored, coverage = null, coverageRequest = null;
 
 function loadCoverage() {
-  const key = JSON.stringify(state.coverage_key);
+  // 带上区域：切换区域时旧区域的图片晚到，不会画到新区域上。
+  const key = state.region + ":" + JSON.stringify(state.coverage_key);
   if (!showExplored || !state.coverage_key || coverageRequest === key) return;
   coverageRequest = key;
   const image = new Image();
@@ -229,6 +231,7 @@ function drawSweep() {
     ctx.fillStyle = ctx.strokeStyle = sweep.color || "#65F0C3";
     ctx.globalAlpha = .26;
     ctx.lineCap = "round";
+    if (!state.m_per_px) { ctx.restore(); return; }
     const scale = zoom / state.m_per_px;
     ctx.beginPath();
     for (const stroke of sweep.strokes) {
@@ -369,8 +372,11 @@ async function loadPois() {
     }, 1500);
   }
 }
+const iconFailures = new Map();  // 图标加载失败次数：最多重试 3 次
+const UNKNOWN_CATEGORY = {icon:"other-play", group:"", color:"#586577"};
+function category(p) { return categories[p.category] || UNKNOWN_CATEGORY; }
 function iconPath(p) {
-  return "/icons/" + (p.done ? "done" : categories[p.category].icon) + ".png?v=" + state.icons;
+  return "/icons/" + (p.done ? "done" : category(p).icon) + ".png?v=" + state.icons;
 }
 function updateSheet() {
   const point = selected && pois.find(p => p.id === selected);
@@ -382,7 +388,7 @@ function updateSheet() {
   const distance = state.fix && state.m_per_px ?
     Math.round(Math.hypot(point.x - state.x, point.y - state.y) * state.m_per_px) : null;
   $("details").textContent = point.category + (distance == null ? "" : " · " + distance + " 米");
-  $("done").hidden = categories[point.category].group === "custom";
+  $("done").hidden = category(point).group === "custom";
   $("done").textContent = point.done ? "取消完成" : "标记完成";
   $("done").disabled = pendingAction !== null;
 }
@@ -491,7 +497,7 @@ function drawPins() {
   const spacing = zoom < .25 ? 28 : 23;
   hits = [];
   function draw(p) {
-    const meta = categories[p.category];
+    const meta = category(p);
     if (zoom < .25 && p.id !== selected && !LANDMARKS.has(meta.group)) return;
     const gx = p.x * zoom, gy = p.y * zoom;
     const x = gx + left, y = gy + top;
@@ -503,6 +509,12 @@ function drawPins() {
     if (!icons.has(path)) {
       const image = new Image();
       image.onload = () => { needsDraw = true; };
+      // 偶尔一次加载失败：过一会儿从缓存里删掉，下次绘制会重试，不会一直显示成圆点。
+      image.onerror = () => {
+        const tries = (iconFailures.get(path) || 0) + 1;
+        iconFailures.set(path, tries);
+        if (tries < 3) setTimeout(() => { icons.delete(path); needsDraw = true; }, 5000 * tries);
+      };
       image.src = path;
       icons.set(path, image);
     }
@@ -549,6 +561,9 @@ function drawPlayer(marker) {
   ctx.fill(); ctx.stroke(); ctx.restore();
 }
 function frame(now) {
+  // 先排下一帧：本帧任何一步出错都不会让地图永久卡住。
+  requestAnimationFrame(frame);
+  if (canvas.clientWidth <= 0 || canvas.clientHeight <= 0) return;
   const ratio = window.devicePixelRatio || 1;
   if (width !== canvas.clientWidth || height !== canvas.clientHeight || dpr !== ratio) {
     const overview = zoom === minZoom();
@@ -561,6 +576,7 @@ function frame(now) {
     needsDraw = false;
     const marker = player && markerAt(now);
     if (following && marker) center(marker.x, marker.y);
+    ctx.restore?.(); ctx.reset?.();  // 上一帧中途出错时清掉残留的 save()/变换状态
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     neededTiles = [];
@@ -581,7 +597,6 @@ function frame(now) {
     drawCatches();
     drawPlayer(marker);
   }
-  requestAnimationFrame(frame);
 }
 
 function pointer(event) { return {x:event.clientX, y:event.clientY}; }

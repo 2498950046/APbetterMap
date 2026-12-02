@@ -108,5 +108,5 @@ class AssetTests(unittest.TestCase):
         with patch.object(assets, "urlopen", side_effect=URLError("offline")) as network:
             with self.assertRaises(URLError):
                 self.download(regions=())
-        self.assertEqual(network.call_count, 3)
+        self.assertEqual(network.call_count, 24 * 3)
         self.assertFalse(list(self.root.rglob("*")))

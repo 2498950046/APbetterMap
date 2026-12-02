@@ -126,7 +126,9 @@ def pin(category, done=False):
 def scale_length(zoom):
     target = 100/zoom
     power = 10**math.floor(math.log10(target))
-    return int(max(value for value in (1, 2, 5) if value*power <= target)*power)
+    if power > target:  # 浮点误差：如 1000.0000000000001 的 log10 恰好进位
+        power /= 10
+    return int(max((value for value in (1, 2, 5) if value*power <= target), default=1)*power)
 
 
 @lru_cache(maxsize=32)

@@ -17,14 +17,15 @@ class WorkerTests(unittest.TestCase):
         worker.stop = Mock()
         worker.stop.is_set.side_effect = [False] * 5 + [True]
         worker.sweep_active.set()
-        capture = Mock(window_snapshot=(None, None, None))
+        capture = Mock(window_snapshot=(None, None, None), client_key=None, circle=None,
+                       circle_source="default", is_foreground=False)
         capture.grab.return_value = None, "未找到游戏"
         with (patch.object(app, "perf_counter", side_effect=count(step=.01)),
               patch.object(app, "SweepSampler") as sampler,
               self.assertLogs(level="ERROR") as logs):
             sampler.return_value.sample_auto.side_effect = ValueError("resize")
             sampler.return_value.sample.side_effect = IndexError("resize")
-            worker.track(capture, Mock(), Mock())
+            worker.track(capture, Mock(levels={}), Mock())
         events = list(worker.drain())
         self.assertEqual(sum(kind == "frame" for kind, _ in events), 5)
         self.assertEqual(sampler.return_value.sample_auto.call_count, 3)
@@ -51,7 +52,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(wait.call_count, 5)
         self.assertEqual(len(logs.records), 6)
         self.assertEqual(list(worker.drain()), [("status", "定位出错，正在重启定位…")] * 5
-                         + [("status", "运行错误，请查看日志")])
+                         + [("worker_failed", "运行错误，请查看日志")])
 
     def test_missing_region_does_not_block_local_tracking(self):
         summary = {"tiles": {"xysg": {"present": 10, "expected": 10, "marked": 0, "missing": 0},
@@ -79,11 +80,12 @@ class WorkerTests(unittest.TestCase):
         worker = app.LiveWorker(15, None)
         worker.stop = Mock()
         worker.stop.is_set.side_effect = [False, True]
-        capture = Mock(window_snapshot=(None, None, None))
+        capture = Mock(window_snapshot=(None, None, None), client_key=None, circle=None,
+                       circle_source="default", is_foreground=False)
         capture.grab.return_value = None, "未找到游戏"
         executor = Mock()
         with patch.object(app, "perf_counter", return_value=0):
-            worker.track(capture, Mock(), executor)
+            worker.track(capture, Mock(levels={}), executor)
         worker.stop.wait.assert_called_once_with(1)
         executor.submit.assert_not_called()
 

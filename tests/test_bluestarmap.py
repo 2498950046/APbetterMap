@@ -28,7 +28,13 @@ class CoordinatesTest(unittest.TestCase):
 class GameFallbackTest(unittest.TestCase):
     def test_requires_exact_title_game_class_and_minimum_client_size(self):
         self.assertTrue(game_title_fallback("AzurPromilia", "UnrealWindow", 640, 360))
+        # 日服等区服的窗口名带后缀（评论区反馈：日服后面多了 JP）。
+        for title in ("AzurPromiliaJP", "AzurPromilia JP", "AzurPromilia (JP)", "azurpromilia_jp"):
+            with self.subTest(title=title):
+                self.assertTrue(game_title_fallback(title, "UnrealWindow", 1280, 720))
         for args in (
+            ("AzurPromiliaSetup", "UnrealWindow", 1280, 720),
+            ("AzurPromilia-Update", "UnrealWindow", 1280, 720),
             ("AzurPromilia Launcher", "UnrealWindow", 1280, 720),
             ("AzurPromilia", "CabinetWClass", 1280, 720),
             ("AzurPromilia", "UnrealWindow", 639, 720),

@@ -2,19 +2,22 @@
 import argparse
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from contextlib import ExitStack
 import logging
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 from tempfile import TemporaryFile
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from time import perf_counter
 
 import cv2
 
 from bsm.assets import download_all, download_bundle, missing_assets
+from bsm import capture as capture_api
 from bsm.capture import Capture, configure_process
+from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
@@ -24,12 +27,55 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
 from bsm.overlay import intersects_roi
 from bsm.mount import MountMonitor, detect_mount_state
 from bsm.poi import FILES, POIIndex
-from bsm.locator import Matcher, SCALES, Tracker
+from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
+
+
+SEARCH_TIMEOUT_MIN = 10
+SEARCH_TIMEOUT_MULTIPLIER = 5
+SEARCH_TIMEOUT_GRACE = 15
+WORKER_RETRY_JOIN = .1
 
 
 def map_error_message(error):
     return f"地图文件读取失败：{error}。请完整解压到可写的普通文件夹后重试"
+
+
+def available_region(region, levels):
+    return region if region is not None and region in levels else None
+
+
+class SearchExecutor:
+    """Run one search at a time without joining stuck native code at process exit."""
+
+    def __init__(self):
+        self.thread = self.future = None
+        self.closed = False
+
+    def submit(self, search, *args):
+        if self.closed or (self.future is not None and not self.future.done()):
+            raise RuntimeError("全图搜索执行器不可用")
+        future = self.future = Future()
+
+        def run():
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = search(*args)
+                except BaseException as error:
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
+
+        self.thread = Thread(target=run, daemon=True, name="全图搜索")
+        self.thread.start()
+        return future
+
+    def shutdown(self, *, wait=True, cancel_futures=False):
+        self.closed = True
+        if self.future is not None and cancel_futures:
+            self.future.cancel()
+        if self.thread is not None and wait:
+            self.thread.join()
 
 
 class LiveWorker:
@@ -43,6 +89,12 @@ class LiveWorker:
         self.asset_thread = None
         self.asset_results = SimpleQueue()
         self.map_retry = Event()
+        self.failed = Event()
+        self.failed_thread = None
+        self.calibration_reset = Event()
+        self.resume_sampling = SimpleQueue()
+        self.thread = None
+        self.diagnostic_snapshot = None
         self.region = region
         self.tracking_selection = 0, region
         self.tracking_maps = None
@@ -62,6 +114,45 @@ class LiveWorker:
     def status(self, value):
         self.events.put(("status", value))
 
+    def start(self):
+        if self.stop.is_set() or (self.thread and self.thread.is_alive()):
+            return False
+        self._start_worker()
+        return True
+
+    def _start_worker(self, previous=None):
+        def run():
+            if previous is not None:
+                previous.join()
+            if not self.stop.is_set():
+                self.run()
+
+        self.failed.clear()
+        self.failed_thread = None
+        self.thread = Thread(target=run, daemon=True, name="地图定位")
+        self.thread.start()
+
+    def retry(self):
+        if self.stop.is_set():
+            return False
+        if self.failed.is_set():
+            previous = self.thread
+            if previous and previous.is_alive():
+                previous.join(timeout=WORKER_RETRY_JOIN)
+                if previous.is_alive() and previous is self.failed_thread:
+                    self._start_worker(previous)
+                    return True
+            return self.start()
+        if self.start():
+            return True
+        self.map_retry.set()
+        return True
+
+    def report_worker_failed(self):
+        self.failed_thread = current_thread()
+        self.failed.set()
+        self.events.put(("worker_failed", "运行错误，请查看日志"))
+
     def start_asset_download(self):
         if self.stop.is_set() or (self.asset_thread and self.asset_thread.is_alive()):
             return False
@@ -76,6 +167,7 @@ class LiveWorker:
 
     def download_assets(self, stop_event):
         report = lambda *progress: self.events.put(("assets_progress", progress))  # noqa: E731
+        failures = []
         try:
             try:
                 # 首选本项目 GitHub 发布页的素材包：一次下载，不给原站逐张抓取增加负担。
@@ -85,24 +177,23 @@ class LiveWorker:
                     raise
                 logging.warning("GitHub 素材包不可用，改从原站下载", exc_info=True)
             if not stop_event.is_set():
-                download_all(report, stop_event)  # 只会补齐仍缺的文件；素材包齐全时这里几乎不发请求
+                download_all(report, stop_event, report_failures=failures.append)
         except Exception:
             logging.exception("地图素材下载失败")
             self.asset_results.put("下载失败，请检查网络和文件夹写入权限")
         else:
-            self.asset_results.put("已取消下载" if stop_event.is_set() else None)
+            if failures:
+                self.asset_results.put(f"{failures[0]} 个素材下载失败，可重试")
+            else:
+                self.asset_results.put("已取消下载" if stop_event.is_set() else None)
 
     def assets_finished(self):
         if self.asset_thread is None or self.asset_thread.is_alive():
-            return False
+            return False, None
         try:
-            error = self.asset_results.get_nowait()
+            return True, self.asset_results.get_nowait()
         except Empty:
-            return False
-        if error:
-            self.events.put(("assets_error", error))
-            return False
-        return True
+            return False, None
 
     def publish_pois(self, regions):
         points = {}
@@ -156,9 +247,10 @@ class LiveWorker:
             self.events.put(("assets_missing", summary))
 
     def reload_requested(self):
-        if self.assets_finished():
+        finished, message = self.assets_finished()
+        if finished:
             self.map_retry.clear()
-            return self.refresh_assets()
+            return self.refresh_assets(message)
         if self.map_retry.is_set():
             self.map_retry.clear()
             maps = self.load_maps()
@@ -168,15 +260,11 @@ class LiveWorker:
             return maps
         return None
 
-    def refresh_assets(self):
+    def refresh_assets(self, message=None):
         maps = self.load_maps()
-        if not maps and self.map_error:
-            self.events.put(("assets_error", self.map_error))
-            self.report_missing_assets()
-            return None
-        self.events.put(("assets_ready", None))
+        self.events.put(("assets_ready", message or (self.map_error if not maps else None)))
         self.report_missing_assets()
-        if not maps:
+        if not maps and self.map_error is None:
             self.events.put(("loading", "地图文件读取失败：未找到地图瓦片"))
         return maps
 
@@ -201,8 +289,7 @@ class LiveWorker:
                     matcher = Matcher(self.tracking_maps)
                     capture = Capture()
                     try:
-                        with ThreadPoolExecutor(max_workers=1) as executor:
-                            self.track(capture, matcher, executor)
+                        self.track(capture, matcher)
                     finally:
                         capture.close()
                     return
@@ -211,14 +298,14 @@ class LiveWorker:
                     if self.stop.is_set():
                         return
                     if self.count_recent_failure(failures) > 5:
-                        self.status("运行错误，请查看日志")
+                        self.report_worker_failed()
                         return
                     self.status("定位出错，正在重启定位…")
                     if self.stop.wait(1):
                         return
         except Exception:
             logging.exception("地图工作线程错误")
-            self.status("运行错误，请查看日志")
+            self.report_worker_failed()
 
     @staticmethod
     def count_recent_failure(failures):
@@ -243,11 +330,34 @@ class LiveWorker:
                 suffix = "（详见日志）" if feature == "自动标记" else ""
                 self.events.put(("sampling_paused", f"{feature}出错，已暂停{suffix}"))
 
-    def track(self, capture, matcher, executor):
+    def track(self, capture, matcher, executor=None):
+        with ExitStack() as shutdown:
+            def replace_executor():
+                shutdown.close()
+                replacement = SearchExecutor()
+                shutdown.callback(replacement.shutdown, wait=False, cancel_futures=True)
+                return replacement
+
+            if executor is None:
+                executor = replace_executor()
+            else:
+                shutdown.callback(executor.shutdown, wait=False, cancel_futures=True)
+            self._track(capture, matcher, executor, replace_executor)
+
+    def _track(self, capture, matcher, executor, replace_executor):
         generation, region = self.tracking_selection
-        tracker = Tracker(matcher, region)
+        tracker = None
         epoch = 0
+        outcomes = deque(maxlen=20)
+        next_wide = 0
+        scope = None
+        last_frame = None
+        diagnostic_key = object()
+        client_metadata = {}
+        missing_selection = None
         pending = None
+        retiring_searches = []
+        search_durations = deque(maxlen=5)
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
@@ -257,17 +367,56 @@ class LiveWorker:
             if refreshed:
                 self.tracking_maps = refreshed
                 matcher = Matcher(refreshed)
-                tracker = Tracker(matcher, tracker.region)
+                tracker = None
                 epoch += 1
             start = perf_counter()
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
                     self.tracking_selection = generation, region
-                    tracker = Tracker(matcher, region)
+                    tracker = None
                     epoch += 1
             except Empty:
                 pass
+            effective = available_region(region, matcher.levels)
+            if region is not None and effective is None and missing_selection != generation:
+                self.events.put(("region_unavailable", (generation, region)))
+                missing_selection = generation
+            if tracker is None:
+                tracker = Tracker(matcher, effective)
+            if pending and not pending[0].done():
+                future, request_epoch, sample_time, result_scope = pending
+                age = start - sample_time
+                typical = sorted(search_durations)[len(search_durations) // 2] if search_durations else 0
+                if age > max(SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MULTIPLIER * typical):
+                    logging.warning("全图搜索超时（%.1f 秒），等待后重试", age)
+                    outcomes.append(search_outcome(None, age * 1000, result_scope, "timeout"))
+                    retiring_searches.append((future, start + SEARCH_TIMEOUT_GRACE))
+                    executor = replace_executor()
+                    pending = None
+                    if request_epoch == epoch and tracker.matchable:
+                        tracker.finish_search(None, sample_time, result_scope, completed=start)
+            while not self.resume_sampling.empty():
+                feature = self.resume_sampling.get_nowait()
+                self.sampling_paused.discard(feature)
+                self.sampling_errors[feature].clear()
+                self.sampling_logged = {key for key in self.sampling_logged if key[0] != feature}
+                if feature == "刷奇波识别":
+                    sweep.context = None
+                else:
+                    sweep.auto_context = None
+            if self.calibration_reset.is_set():
+                self.calibration_reset.clear()
+                try:
+                    message = ("已重置小地图校准" if capture.reset_calibration(start)
+                               else "未找到游戏，无法重置小地图校准")
+                except OSError as error:
+                    message = f"重置小地图校准失败：{error}"
+                else:
+                    tracker = Tracker(matcher, effective)
+                    epoch += 1
+                    last_frame = None
+                self.events.put(("tracking_notice", message))
             calibrating = False
 
             def show_calibration():
@@ -275,41 +424,94 @@ class LiveWorker:
                 calibrating = True
                 self.status("正在校准小地图")
 
+            previous_key = capture.client_key
             try:
                 previous_circle = capture.circle
-                frame, capture_state = capture.grab(start, show_calibration)
+                frame, capture_state = capture.grab(
+                    start, show_calibration,
+                    defer_recovery=tracker.matchable and bool(pending or tracker.candidate))
             except Exception:
                 if previous_state != "抓屏失败":
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
-            if capture.circle != previous_circle or snapshot[0] != previous_window[0]:
-                tracker = Tracker(matcher, tracker.region)
+            if capture.circle != previous_circle or capture.client_key != previous_key:
+                tracker = Tracker(matcher, effective)
                 epoch += 1
+                last_frame = None
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
             was_visible = tracker.visible
+            was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
-            if tracker.visible != was_visible or (pending and fix):
+            if (tracker.visible != was_visible or tracker.matchable != was_matchable
+                    or (pending and fix and not tracker.provisional)):
                 epoch += 1
             if pending and pending[0].done():
-                future, request_epoch, sample_time, scope = pending
+                future, request_epoch, sample_time, result_scope = pending
                 try:
                     vote, elapsed = future.result()
+                    search_durations.append(elapsed / 1000)
                     logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch == epoch and tracker.visible and start-sample_time <= 5:
-                        fix = tracker.verify_search(vote, frame, start, sample_time, scope)
-                        if fix:
-                            state = "已定位"
+                    if request_epoch != epoch or not tracker.matchable:
+                        outcome = "epoch-reset"
+                    else:
+                        tracker.last_search_s = elapsed / 1000
+                        if start - sample_time > tracker.freshness:
+                            tracker.finish_search(None, sample_time, result_scope, completed=start)
+                            outcome = "stale-dropped"
+                        else:
+                            verified = tracker.verify_search(vote, frame, start, sample_time, result_scope)
+                            outcome = tracker.search_outcome
+                            if verified:
+                                fix = verified
+                                state = "已定位"
+                    outcomes.append(search_outcome(vote, elapsed, result_scope, outcome))
                 except Exception:
                     logging.exception("全图搜索失败")
+                    if request_epoch == epoch and tracker.matchable:
+                        tracker.finish_search(None, sample_time, result_scope, completed=start)
                 pending = None
             state = capture_state or state
+            if state == FOG_STATE:
+                # A visible fogged minimap is evidence that the crop is still valid.
+                capture.last_good = start
             capture.report(state, start)
-            if tracker.visible and not fix and pending is None and tracker.search_due(start):
+            retiring_searches = [(future, deadline) for future, deadline in retiring_searches
+                                 if future.running()]
+            # After the grace period one replacement may overlap a stuck search.
+            can_search = (not retiring_searches or
+                          (len(retiring_searches) == 1 and start >= retiring_searches[0][1]))
+            if (tracker.matchable and (not fix or tracker.provisional)
+                    and pending is None and can_search and tracker.search_due(start)):
                 scope = tracker.search_region
-                pending = executor.submit(timed_search, matcher, frame, scope), epoch, start, scope
+                wide = ((tracker.provisional or start - capture.last_good >= 10)
+                        and start >= next_wide and not (tracker.candidate or tracker.temporal))
+                scales = SCALES
+                if wide:
+                    next_wide = start + 9
+                    scales = WIDE_SCALES
+                elif tracker.candidate and tracker.candidate[0].scale not in SCALES:
+                    scales = (*SCALES, tracker.candidate[0].scale)
+                future = executor.submit(timed_search, matcher, frame, scope, scales,
+                                         tracker.prepared_clean)
+                pending = future, epoch, start, scope
+            if frame is not None and capture.is_foreground:
+                last_frame = frame
+            if capture.client_key != diagnostic_key:
+                diagnostic_key = capture.client_key
+                client = diagnostic_key[1:] if diagnostic_key else None
+                client_metadata = {"client_size": client, "window_dpi": capture.window_dpi(),
+                                   "prior": prior_circle(*client) if client else None}
+            prior = client_metadata["prior"]
+            self.diagnostic_snapshot = (
+                last_frame, capture.is_foreground, tracker.visible,
+                {**client_metadata, "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
+                 "circle": capture.circle, "circle_source": capture.circle_source,
+                 "prior_distance": prior_distance(capture.circle, prior) if capture.circle and prior else None,
+                 "region_choice": region or "auto", "searched_scope": scope or "auto",
+                 "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
             elapsed = (perf_counter()-start)*1000
@@ -459,10 +661,23 @@ class SweepSampler:
         self.events.put(("sweep_catch", (generation, anchor, catch_id, action[0], result, frame)))
 
 
-def timed_search(matcher, frame, region):
+def search_outcome(vote, elapsed, scope, outcome):
+    return {"region": vote.region if vote else scope, "score": vote.score if vote else None,
+            "margin": vote.margin if vote else None, "scale": vote.scale if vote else None,
+            "elapsed_ms": round(elapsed, 1), "outcome": outcome}
+
+
+def timed_search(matcher, frame, region, scales=SCALES, clean=None):
     start = perf_counter()
-    fix = matcher.global_search(frame, SCALES, region)
-    return fix, (perf_counter()-start)*1000
+    if clean is None:
+        fix = matcher.global_search(frame, scales, region)
+    else:
+        fix = matcher.global_search(frame, scales, region, clean=clean)
+    elapsed = (perf_counter()-start)*1000
+    if scales is WIDE_SCALES:
+        logging.info("宽范围搜索 %.1f 毫秒，最佳比例 %s，分数 %s", elapsed,
+                     f"{fix.scale:.2f}" if fix else "—", f"{fix.score:.3f}" if fix else "—")
+    return fix, elapsed
 
 
 def replay(folder, matcher, region=None):
@@ -477,11 +692,12 @@ def replay(folder, matcher, region=None):
         fix, state, mode = tracker.step(frame, now)
         tracking_ms = (perf_counter()-start)*1000 if mode else None
         global_ms = None
-        if not fix and state != "小地图不可见" and tracker.search_due(now):
+        if (not fix or tracker.provisional) and tracker.matchable and tracker.search_due(now):
             scope = tracker.search_region
-            vote, global_ms = timed_search(matcher, frame, scope)
-            fix = tracker.finish_search(vote, now, scope)
-            if fix:
+            vote, global_ms = timed_search(matcher, frame, scope, clean=tracker.prepared_clean)
+            verified = tracker.verify_search(vote, frame, now, now, scope)
+            if verified:
+                fix = verified
                 state = "已定位"
         yield path, now, fix, state, tracking_ms, global_ms
 
@@ -534,17 +750,31 @@ def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
     args = parser.parse_args()
-    cv2.setNumThreads(2)
     if args.selftest:
+        cv2.setNumThreads(2)
         selftest(args.selftest)
         return
+    try:
+        run_window()
+    except Exception as error:
+        logging.exception("蓝原更好的地图启动失败")
+        show_startup_error(error)
+
+
+def show_startup_error(error):
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(
+        None, f"蓝原更好的地图启动失败：{error}，详见 logs\\bsm.log",
+        "蓝原更好的地图", 0x10)
+
+
+def run_window():
     import ctypes
     # 单实例：已经开着就直接退出（不弹窗、不抢焦点）
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\APbetterMap.single")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         bring_existing_window_to_front()
         return
-    configure_process()
     startup_error = None
     try:
         with TemporaryFile(dir=ROOT):
@@ -552,9 +782,12 @@ def main():
         setup_logging(console=sys.stderr is not None)
     except OSError as error:
         startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
+    cv2.setNumThreads(2)
+    configure_process()
     import tkinter as tk
     from bsm.ui import MapWindow
     settings = load()
+    settings.pop("calibration", None)
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()
     done_hotkey = GlobalHotkey(binding_id=2)
@@ -571,14 +804,17 @@ def main():
         from bsm.mapdata import RESOURCES
         icon = RESOURCES / "assets" / "app.ico"
         if icon.exists():
-            root.iconbitmap(default=str(icon))
+            try:
+                root.iconbitmap(default=str(icon))
+            except tk.TclError:
+                logging.warning("无法设置窗口图标", exc_info=True)
         worker = LiveWorker(float(settings["hz"]),
                             None if settings["region"] == "auto" else settings["region"])
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
         if startup_error:
             worker.events.put(("loading", startup_error))
             worker.status(startup_error)
-        Thread(target=worker.run, daemon=True, name="地图定位").start()
+        worker.start()
         window = MapWindow(root, settings, worker, make_lan, hotkey, done_hotkey)
         window.show(previous)
         if not hotkey.start(window.overlay.settings["hotkey"]):
@@ -587,8 +823,6 @@ def main():
             window.done_key_notice.set("快捷键被占用")
         window.search_migration()
         root.mainloop()
-    except Exception:
-        logging.exception("蓝原更好的地图启动失败")
     finally:
         hotkey.stop()
         done_hotkey.stop()

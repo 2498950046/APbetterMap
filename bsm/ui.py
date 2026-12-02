@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from itertools import chain
 import logging
 import math
+import os
 from queue import Empty
 from threading import Thread
 from time import perf_counter, time
@@ -19,6 +20,7 @@ from .config import save
 from .explore import (MAX_SCAN_METERS, MIN_SCAN_METERS, SAVE_DELAY, SCAN_METERS_STEP,
                       playable_mask, scan_radius, tint_image)
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
+from .locator import FOG_STATE
 from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
 from .overlay import OverlayWindow, WARNING
@@ -244,6 +246,8 @@ class MapWindow:
         tk.Frame(root, height=1, bg=C.BORDER).pack(fill="x")
 
         self.status = tk.StringVar(value="正在检查地图缓存")
+        self.status_notice_until = 0
+        self.searching_since = self.last_searching_frame = None
         self.done_feedback = tk.StringVar()
         self.search_feedback = tk.StringVar()
         self.sampling_notices = []
@@ -266,8 +270,14 @@ class MapWindow:
         status_bar = tk.Frame(root, bg=C.STATUS)
         status_bar.pack(side="bottom", fill="x")
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
-        ttk.Label(status_bar, textvariable=display, padding=(10, 4), style="Status.TLabel").pack(
-            side="left")
+        self.diagnostic_buttons = tk.Frame(status_bar, bg=C.STATUS)
+        Pill(self.diagnostic_buttons, self.save_diagnostic, "保存诊断", background=C.STATUS).pack(side="left")
+        Pill(self.diagnostic_buttons, self.reset_minimap_calibration, "重置小地图校准",
+             background=C.STATUS).pack(side="left")
+        self.retry_tracking = Pill(status_bar, self.retry_worker, "重试定位", background=C.STATUS)
+        self.status_label = ttk.Label(status_bar, textvariable=display, padding=(10, 4),
+                                      style="Status.TLabel")
+        self.status_label.pack(side="left")
         self.lan_status = tk.StringVar()
         ttk.Label(status_bar, textvariable=self.lan_status, style="Status.TLabel").pack(side="left")
         self.lan_link_button = Pill(status_bar, lambda: self.show_lan_links(self.lan_urls),
@@ -541,6 +551,8 @@ class MapWindow:
 
     def toggle_sweep(self):
         self.sweep.set_enabled(not self.sweep.enabled)
+        if self.sweep.enabled:
+            self.resume_optional("刷奇波识别")
         self.sync_sweep_worker()
         self.sweep_changed()
         self.refresh_sweep_ui()
@@ -1041,7 +1053,11 @@ class MapWindow:
             except tk.TclError:
                 logging.warning("旧版本窗口尺寸无效：%s", target)
         choice = self.settings["region"]
+        if choice not in REGIONS:
+            choice = "auto"
         region = self.settings["last_region"] if choice == "auto" else choice
+        if region not in REGIONS:
+            region = self.region if self.region in REGIONS else next(iter(REGIONS))
         self.set_region(region, remember_zoom=False)
         self.region_picker.set(choice)
         self.choose(choice)
@@ -1307,11 +1323,18 @@ class MapWindow:
         if not self.undo_stack:
             self.status.set("没有可以撤销的操作")
             return "break"
-        region, point_id, was_done = self.undo_stack.pop()
+        region, point_id, was_done = self.undo_stack[-1]
+        previous = point_id in self.store.done(region)
         self.store.set_done(region, point_id, was_done)
+        try:
+            self.store.save()
+        except OSError as error:
+            self.store.set_done(region, point_id, previous)
+            self.tracking_notice(f"保存失败：{error}")
+            return "break"
+        self.undo_stack.pop()
         if not was_done:
             self.remember_auto_undo(region, point_id)
-        self.store.save()
         index = self.pois.get(region)
         name = next((p.name for p in index.points if p.id == point_id), "点位") if index else "点位"
         self.refresh_completion(False)
@@ -1354,12 +1377,19 @@ class MapWindow:
         if not self.editing or not name:
             return
         region, x, y, point = self.editing
-        if point:
-            entry = next(entry for entry in self.store.markers(region) if entry["id"] == point.id)
-            entry["name"] = name
-            self.store.save()
-        else:
-            entry = self.store.add_marker(region, name, x, y)
+        entries = self.store.markers(region)
+        previous = [entry.copy() for entry in entries]
+        try:
+            if point:
+                entry = next(entry for entry in entries if entry["id"] == point.id)
+                entry["name"] = name
+                self.store.save()
+            else:
+                entry = self.store.add_marker(region, name, x, y)
+        except OSError as error:
+            entries[:] = previous
+            self.tracking_notice(f"保存失败：{error}")
+            return
         self.cancel_marker()
         self.refresh_extras()
         self.select_point(Point(entry["id"], name, "自定义标记", x, y))
@@ -1371,11 +1401,17 @@ class MapWindow:
     def delete_marker(self):
         if not self.selected:
             return
+        entries = self.store.markers(self.region)
+        previous = entries[:]
+        entries[:] = [entry for entry in entries if entry["id"] != self.selected.id]
+        try:
+            self.store.save()
+        except OSError as error:
+            entries[:] = previous
+            self.tracking_notice(f"保存失败：{error}")
+            return
         if self.editing:
             self.cancel_marker()
-        entries = self.store.markers(self.region)
-        entries[:] = [entry for entry in entries if entry["id"] != self.selected.id]
-        self.store.save()
         self.refresh_extras()
         self.select_point(None)
 
@@ -1493,7 +1529,8 @@ class MapWindow:
 
     def choose(self, value):
         self.choice = value
-        self.searching_since = None
+        self.searching_since = self.last_searching_frame = None
+        self.diagnostic_buttons.pack_forget()
         self.generation += 1
         self.worker.selection.put((self.generation, None if self.choice == "auto" else self.choice))
         self.trail.clear()
@@ -1503,15 +1540,16 @@ class MapWindow:
             self.center = (SIZE/2, SIZE/2)
         if self.choice != "auto":
             self.set_region(self.choice)
-        self.status.set(f"{REGIONS[self.region]}  ·  搜索中")
+        self.status.set(f"{REGIONS.get(self.region, '地图')}  ·  搜索中")
         self.chip.update_state("搜索中", "wait")
         self.refresh_nearby()
         self.request_draw()
 
     def set_region(self, region, *, remember_zoom=True):
-        if self.region != region:
+        if region in REGIONS and self.region != region:
             if remember_zoom:
                 self.swap_region_zoom(self.region, region)
+            self.preview_zoom = None
             self.region = region
             self.explore_previous = None
             self.cancel_explore_reset()
@@ -1539,14 +1577,14 @@ class MapWindow:
                 return same[-1]
             return min(5, max(.08, current * kind(new, 1.0) / kind(old, 1.0)))
 
-        zooms["main"].pop(old, None)
-        zooms["main"][old] = self.zoom  # 重新插入，保证“最近一次”排在最后
+        if old in REGIONS:
+            zooms["main"].pop(old, None)
+            zooms["main"][old] = self.zoom  # 重新插入，保证“最近一次”排在最后
         self.zoom = pick(zooms["main"], self.zoom)
-        if self.preview_zoom is not None:
-            self.preview_zoom = self.zoom
         overlay = self.overlay.settings
-        zooms["overlay"].pop(old, None)
-        zooms["overlay"][old] = overlay["zoom"]
+        if old in REGIONS:
+            zooms["overlay"].pop(old, None)
+            zooms["overlay"][old] = overlay["zoom"]
         overlay["zoom"] = pick(zooms["overlay"], overlay["zoom"])
         self.schedule_save()
         self.overlay_changed()
@@ -1579,6 +1617,7 @@ class MapWindow:
         self.store.data["theme"] = C.name
         self.schedule_save()
         self.scale_key = None
+        self.map_cache = None
         self.marker_view = None  # 让比例尺等覆盖层按新主题重画
         self.request_draw()
 
@@ -2079,6 +2118,8 @@ class MapWindow:
 
     def toggle_auto_done(self):
         self.store.data["auto_done"] = not self.store.data["auto_done"]
+        if self.store.data["auto_done"]:
+            self.resume_optional("自动标记")
         self.sync_auto_done()
         self.schedule_save()
 
@@ -2302,7 +2343,7 @@ class MapWindow:
             coverage_key = self.region, version, C.EXPLORED, self.lan.coverage_session
             if self.lan_state is None or self.lan_state["coverage_key"] != coverage_key:
                 self.lan.publish_explore(self.region, version, cells, C.EXPLORED)
-            state = dict(region=self.region, region_name=REGIONS[self.region],
+            state = dict(region=self.region, region_name=REGIONS.get(self.region, "地图"),
                          x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
                          heading=float(self.heading) if self.heading is not None else None,
                          score=float(fix.score) if fix else None, state=self.chip.text,
@@ -2399,6 +2440,83 @@ class MapWindow:
         if self.assets_offer.winfo_manager():
             self.assets_later.pack(side="left")
 
+    def tracking_notice(self, message):
+        self.status_notice_until = perf_counter() + 12
+        self.status.set(message)
+
+    def retry_worker(self):
+        if self.worker.retry():
+            self.retry_tracking.pack_forget()
+        else:
+            self.tracking_notice("定位尚未退出，请稍后重试")
+
+    def reset_minimap_calibration(self):
+        self.worker.calibration_reset.set()
+
+    def resume_optional(self, feature):
+        self.worker.resume_sampling.put(feature)
+        self.sampling_notices[:] = [notice for notice in self.sampling_notices
+                                    if not notice.startswith(feature)]
+        self.status.set(self.status.get())
+
+    def save_diagnostic(self):
+        try:
+            from .diagnose import export
+            snapshot = self.worker.diagnostic_snapshot
+            if snapshot is None:
+                self.tracking_notice("暂无定位诊断")
+                return
+            folder = export(snapshot)
+        except Exception:
+            logging.exception("保存诊断失败")
+            self.tracking_notice("保存诊断失败，请查看日志")
+            return
+        screenshot = "只含小地图截图，不含 UID" if snapshot[0] is not None else "无小地图截图"
+        self.tracking_notice(f"已保存诊断到 {folder}（{screenshot}），可以发给作者")
+        try:
+            os.startfile(folder)
+        except Exception:
+            logging.exception("打开诊断目录失败")
+
+    def expire_search_hint(self, now):
+        if self.last_searching_frame is not None and now - self.last_searching_frame >= 60:
+            self.searching_since = self.last_searching_frame = None
+            self.diagnostic_buttons.pack_forget()
+
+    def search_hint(self, fix, state, now):
+        self.expire_search_hint(now)
+        if state == FOG_STATE:
+            self.searching_since = self.last_searching_frame = None
+            self.diagnostic_buttons.pack_forget()
+            return "当前位置在小地图上还没探索，探索后才能定位"
+        snapshot = getattr(self.worker, "diagnostic_snapshot", None)
+        foreground = snapshot is not None and snapshot[1]
+        waiting = state == "搜索中" or (state == "小地图不可见" and foreground)
+        if fix or state == "未找到游戏":
+            self.searching_since = self.last_searching_frame = None
+        elif waiting:
+            if self.searching_since is None:
+                self.searching_since = now
+            self.last_searching_frame = now
+        elif (self.searching_since is not None
+              and self.last_searching_frame - self.searching_since < 15
+              and now - self.last_searching_frame > .65):
+            self.searching_since = None
+        stuck = (self.searching_since is not None
+                 and self.last_searching_frame - self.searching_since >= 15)
+        if not stuck:
+            self.diagnostic_buttons.pack_forget()
+            return None
+        if not self.diagnostic_buttons.winfo_manager():
+            self.diagnostic_buttons.pack(side="right", padx=4, before=self.status_label)
+        if self.choice != "auto":
+            hint = "请切回「自动」"
+        elif snapshot is None or not snapshot[2] or snapshot[3].get("circle") is None:
+            hint = "请露出小地图"
+        else:
+            hint = "请关闭 HDR/滤镜并恢复缩放"
+        return f"{hint}；仍不行请点「保存诊断」发给作者"
+
     def poll(self):
         try:
             for event, payload in self.worker.drain():
@@ -2419,14 +2537,18 @@ class MapWindow:
                 elif event == "assets_ready":
                     clear_tiles()
                     self.overlay_revision += 1
-                    self.assets_busy = False
-                    self.assets_card.place_forget()
-                    self.assets_offer.pack_forget()
-                    self.assets_bar.pack_forget()
-                    self.assets_note.pack_forget()
-                    self.assets_cancel.pack_forget()
-                    self.assets_download.update_label("下载素材")
-                    self.assets_download.pack(side="left", before=self.assets_readme)
+                    if payload:
+                        self.asset_error(payload)
+                        self.tracking_notice(payload)
+                    else:
+                        self.assets_busy = False
+                        self.assets_card.place_forget()
+                        self.assets_offer.pack_forget()
+                        self.assets_bar.pack_forget()
+                        self.assets_note.pack_forget()
+                        self.assets_cancel.pack_forget()
+                        self.assets_download.update_label("下载素材")
+                        self.assets_download.pack(side="left", before=self.assets_readme)
                     pin.cache_clear()
                     if self.lan:
                         self.lan.refresh_tiles()
@@ -2452,7 +2574,21 @@ class MapWindow:
                     self.dirty_layers = True
                     self.request_draw()
                 elif event == "status":
+                    if payload != "正在校准小地图" or perf_counter() >= self.status_notice_until:
+                        self.status.set(payload)
+                elif event == "worker_failed":
                     self.status.set(payload)
+                    self.retry_tracking.pack(side="right", padx=4)
+                elif event == "tracking_notice":
+                    self.tracking_notice(payload)
+                elif event == "region_unavailable":
+                    generation, region = payload
+                    if generation == self.generation and self.choice == region:
+                        self.region_picker.set("auto")
+                        self.choose("auto")
+                        if self.region not in self.maps and self.maps:
+                            self.set_region(next(iter(self.maps)))
+                        self.tracking_notice(f"「{REGIONS.get(region, region)}」地图未加载，已切回「自动」")
                 elif event == "sampling_paused":
                     self.sampling_notices.append(payload)
                     self.status.set(self.status.get())
@@ -2495,23 +2631,15 @@ class MapWindow:
                     if fix and self.follow:
                         self.preview_zoom = None
                     level = "ok" if state == "已定位" else (
-                        "wait" if state.startswith(("跟踪中", "搜索中")) else "off")
+                        "wait" if state == FOG_STATE or state.startswith(("跟踪中", "搜索中")) else "off")
                     self.chip.update_state(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
-                    # 手动指定区域却长时间找不到：多半是人在别的区域，提醒切回「自动」。
-                    if fix or state != "搜索中" or self.choice == "auto":
-                        self.searching_since = None
-                    elif getattr(self, "searching_since", None) is None:
-                        self.searching_since = perf_counter()
                     now = perf_counter()
-                    if now < self.route_limit_until:
-                        continue
-                    if self.searching_since and now - self.searching_since > 15:
-                        self.status.set(f"已手动选择「{REGIONS[self.choice]}」但一直找不到位置，"
-                                        "如果你在别的区域，请切回「自动」")
-                    else:
-                        self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
+                    hint = self.search_hint(fix, state, now)
+                    if now >= max(self.route_limit_until, self.status_notice_until):
+                        self.status.set(hint or f"{REGIONS.get(self.region, '地图')}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
+            self.expire_search_hint(now)
             self.refresh_explore(now)
             if self.sweep.ensure_fresh_day():
                 self.sweep_changed()
@@ -2659,7 +2787,8 @@ class MapWindow:
 
     def set_draw_mode(self, mode):
         self.draw_mode = mode
-        self.stroke = None
+        self.stroke = self.straight_anchor = None
+        self.stroke_corners = set()
         self.clear_stroke_preview()
         self.draw_button.update_label("✏ 画线中" if mode else "✏ 画线", bool(mode))
         if mode:
@@ -2729,6 +2858,8 @@ class MapWindow:
             self.straight_anchor = None
 
     def extend_stroke(self, event):
+        if not self.stroke:
+            return
         point = list(self.map_coords(event))
         if getattr(event, "state", 0) & 1:
             self.start_straight_segment(event)
@@ -2821,7 +2952,7 @@ class MapWindow:
     def draw_drawings(self, screen):
         """把本区域的线画到画布上：深色描边 + 彩色主线 + 末端箭头，位于底图之上、点位之下。"""
         c = self.canvas
-        strokes = {s["id"]: s for s in self.drawings()}
+        strokes = {s["id"]: s for s in self.drawings() if len(s.get("points", ())) >= 2}
         for stroke_id in list(self.drawing_items):
             if stroke_id not in strokes:
                 for item in self.drawing_items.pop(stroke_id):
@@ -2918,16 +3049,23 @@ class MapWindow:
             self.drain_lan_actions(128)
         if self.lan_start is not None:
             def stop_after_start(future):
-                if future.exception() is None:
+                if not future.cancelled() and future.exception() is None:
                     future.result()[0].stop(wait=False)
             self.lan_start.add_done_callback(stop_after_start)
         # 记下当前区域的缩放（主窗口 + 悬浮窗），下次进入该区域时沿用
-        self.store.data["zooms"]["main"][self.region] = self.zoom
-        self.store.data["zooms"]["overlay"][self.region] = self.overlay.settings["zoom"]
+        if self.region in REGIONS:
+            self.store.data["zooms"]["main"][self.region] = self.zoom
+            self.store.data["zooms"]["overlay"][self.region] = self.overlay.settings["zoom"]
         if self.save_pending is not None:
             self.root.after_cancel(self.save_pending)
-        self.flush_store()
-        self.save_explore(perf_counter(), "all")
+        try:
+            self.flush_store()
+        except OSError:
+            logging.exception("关闭时保存进度失败")
+        try:
+            self.save_explore(perf_counter(), "all")
+        except OSError:
+            logging.exception("关闭时保存探索记录失败")
         try:
             save({**self.settings, "geometry": self.root.geometry(),
                   "zoom": round(self.zoom, 4), "region": self.choice, "last_region": self.region})

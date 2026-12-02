@@ -152,8 +152,8 @@ def _fetch(path, url, tile, stop_event):
 
 
 def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIONS,
-                 include_poi=True, tile_finished=None, tile_error=None):
-    """Report completed missing files (including confirmed absent tiles), then return new files."""
+                 include_poi=True, tile_finished=None, tile_error=None, report_failures=None):
+    """Return new files. Report the failure count if requested, otherwise raise the first failure."""
     groups = {
         region: [(path, url) for path, url in _tiles(root, region)
                  if not _present(path) and (path.is_file() or not _present(_marker(path)))]
@@ -162,6 +162,7 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
     pois = [(path, url) for path, url in _pois(root) if not _present(path)] if include_poi else []
     total = sum(map(len, groups.values())) + len(pois)
     done = new_files = 0
+    failed = []  # 个别底图下载失败不中断其余下载，最后统一报错（下次启动还会补）
     lock = Lock()
     progress(done, total, "正在准备下载")
 
@@ -189,9 +190,14 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
                     count += _fetch(path, url, True, stop_event)
                 except Exception as error:
                     if tile_error is None:
-                        stop_event.set()
-                        raise
-                    tile_error(region, path.stem, error)
+                        with lock:
+                            failed.append(error)
+                            if len(failed) == 1:
+                                logging.warning("底图下载失败 %s %s", region, path.stem, exc_info=True)
+                            if len(failed) >= 30:  # 大量失败：多半是网络断了，别再空跑
+                                stop_event.set()
+                    else:
+                        tile_error(region, path.stem, error)
                 report(f"底图 · {REGIONS.get(region, region)}")
             return count
 
@@ -207,8 +213,17 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
     for path, url in pois:
         if stop_event.is_set():
             break
-        new_files += _fetch(path, url, False, stop_event)
+        try:
+            new_files += _fetch(path, url, False, stop_event)
+        except Exception as error:
+            failed.append(error)
+            if len(failed) == 1:
+                logging.warning("点位素材下载失败 %s", path.name, exc_info=True)
         report("点位 · 星原档案室")
+    if failed:
+        if report_failures is None:
+            raise failed[0]
+        report_failures(len(failed))
     return new_files
 
 
@@ -236,7 +251,7 @@ def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, o
     received = 0
     progress(0, max(total, 1), "正在从 GitHub 下载素材包")
     try:
-        with opener(bundle["url"], timeout=60) as reply, open(archive, "wb") as output:
+        with opener(bundle["url"], timeout=20) as reply, open(archive, "wb") as output:
             while not stop_event.is_set():
                 chunk = reply.read(1 << 20)
                 if not chunk:
@@ -253,6 +268,8 @@ def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, o
         with zipfile.ZipFile(archive) as bundle_zip:
             members = [m for m in bundle_zip.infolist() if not m.is_dir()]
             for member in members:
+                if stop_event.is_set():
+                    return written
                 name = member.filename.replace("\\", "/")
                 if not _BUNDLE_MEMBER.fullmatch(name) or member.file_size > 20_000_000:
                     continue  # 白名单之外的条目（说明文件、异常路径）一律跳过

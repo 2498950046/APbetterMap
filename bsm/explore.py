@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import fsutil
 from .mapdata import SIZE
 from .render import METERS_PER_PIXEL
 
@@ -63,19 +64,30 @@ class ExploreGrid:
         self.cells = np.zeros((SIDE, SIDE), np.uint8)
         self.version = 0
         self.save_due = None
+        self.unread = False  # 文件在但暂时读不了：保存前要先合并，不能直接覆盖
         try:
-            raw = path.read_bytes()
-            if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise ValueError("invalid PNG header")
-            cells = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
-            if (cells is None or cells.shape != self.cells.shape or cells.dtype != np.uint8
-                    or np.any((cells != 0) & (cells != 255))):
-                raise ValueError("invalid coverage grid")
-            self.cells = cells
+            self.cells = self._read()
         except FileNotFoundError:
             pass
-        except (ValueError, OSError, cv2.error) as error:
+        except OSError as error:
+            self.unread = True
             logging.warning("读取扫图记录失败 %s: %s", path, error)
+        except (ValueError, cv2.error) as error:
+            logging.warning("扫图记录已损坏 %s: %s", path, error)
+            try:  # 坏文件改名留底，免得之后被新记录覆盖后再也找不回
+                os.replace(path, path.with_name(f"{path.name}.broken"))
+            except OSError:
+                pass
+
+    def _read(self):
+        raw = self.path.read_bytes()
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("invalid PNG header")
+        cells = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+        if (cells is None or cells.shape != self.cells.shape or cells.dtype != np.uint8
+                or np.any((cells != 0) & (cells != 255))):
+            raise ValueError("invalid coverage grid")
+        return cells
 
     def changed(self):
         self.version += 1
@@ -109,13 +121,27 @@ class ExploreGrid:
         return cv2.countNonZero(cv2.bitwise_and(self.cells, playable)) / total if total else None
 
     def reset(self):
-        if cv2.countNonZero(self.cells):
+        # 用户主动清空：之前没读出来的旧记录也不要了（否则保存时会被合并回来）。
+        if cv2.countNonZero(self.cells) or self.unread:
+            self.unread = False
             self.cells.fill(0)
             self.changed()
 
     def save(self):
         if self.save_due is None:
             return
+        if self.unread:
+            try:
+                before = cv2.countNonZero(self.cells)
+                np.maximum(self.cells, self._read(), out=self.cells)
+                if cv2.countNonZero(self.cells) != before:
+                    self.version += 1  # 合并进了旧记录：让桌面/手机的覆盖图刷新
+            except FileNotFoundError:
+                pass
+            except (ValueError, cv2.error):
+                logging.warning("扫图记录已损坏，将被覆盖 %s", self.path)
+            # 仍是 OSError（读不了）就原样抛出：这次不保存，下次再试，不覆盖原记录。
+            self.unread = False
         try:
             ok, png = cv2.imencode(".png", self.cells)
         except cv2.error as error:
@@ -127,10 +153,9 @@ class ExploreGrid:
         try:
             with out:
                 out.write(png.tobytes())
-            os.replace(out.name, self.path)
+            fsutil.replace(out.name, self.path)
         finally:
-            if os.path.exists(out.name):
-                os.unlink(out.name)
+            fsutil.discard(out.name)
         self.save_due = None
 
     def export(self):

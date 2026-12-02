@@ -12,12 +12,14 @@ import re
 import secrets
 import socket
 from threading import BoundedSemaphore, Event, Lock, Thread
+import time
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
 from PIL import Image, ImageColor
 
+from . import fsutil
 from .explore import COVERAGE_ALPHA, SIDE
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
 from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
@@ -64,16 +66,22 @@ def load_token(path):
         token = saved.get("token") if isinstance(saved, dict) else None
         if isinstance(token, str) and TOKEN.fullmatch(token):
             return token
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, RecursionError):
         pass
+    except OSError:
+        # 文件在但读不了（被占用/没权限）：本次用临时令牌，不覆盖原文件，免得手机上的旧链接永久失效。
+        logging.warning("读取手机同步令牌失败，本次使用临时令牌", exc_info=True)
+        return secrets.token_urlsafe(9)
     token = secrets.token_urlsafe(9)
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".lan-{secrets.token_hex(6)}.tmp")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({"token": token}), encoding="utf-8")
-        temporary.replace(path)
+        fsutil.replace(temporary, path)
+    except OSError:
+        logging.warning("保存手机同步令牌失败，本次使用临时令牌", exc_info=True)
     finally:
-        temporary.unlink(missing_ok=True)
+        fsutil.discard(temporary)
     return token
 
 
@@ -200,8 +208,19 @@ class LanServer:
     def serve(self):
         http = self.http
         try:
+            failures = 0
             while not http.stopped.is_set():
-                http.handle_request()
+                try:
+                    http.handle_request()
+                    failures = 0
+                except OSError:
+                    # 睡眠唤醒、换网卡时 select/accept 可能报错一次；连续出错才放弃。
+                    failures += 1
+                    if failures == 1:
+                        logging.warning("手机同步收请求出错，继续运行", exc_info=True)
+                    if failures >= 50:
+                        raise
+                    time.sleep(min(1, .05 * failures))
         finally:
             http.server_close()
             self.http = None
