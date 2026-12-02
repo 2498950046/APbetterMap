@@ -21,7 +21,8 @@ TILE_REGIONS = ("xysg", "fls")
 # 这些区域只有一张整图（来自星原档案室 promilia.wiki），放在 8192 画布正中，切成同规格瓦片复用整套流程。
 # 值：(文件名, 边长, 画布偏移)。点位坐标：x = lng + 偏移，y = 边长 - lat + 偏移。
 NATIVE = {"xll": ("tex_minimap_200000.webp", 2048, 3072)}
-LEVELS = (1, 2, 8)
+# 缓存只保留 1/2 和 1/8 缩小版；全分辨率直接读原始瓦片（界面放大、手机网页、离线工具都这样取）。
+LEVELS = (2, 8)
 
 
 def tile_pixel(x, y, px=0, py=0):
@@ -81,6 +82,12 @@ def ensure_native_tiles(root=ROOT / "maps"):
                 cv2.imwrite(str(target / f"{first + i}_{first + j}.png"), tile)
 
 
+def _drop_full_resolution(cache, region):
+    """旧版本生成过全分辨率缓存（每张约 100 MB），现在不再使用，顺手删掉。"""
+    for path in cache_paths(cache, region, 1):
+        path.unlink(missing_ok=True)
+
+
 def build_maps(root=ROOT / "maps", status=None):
     ensure_native_tiles(root)
     cache = root / "cache"
@@ -94,6 +101,7 @@ def build_maps(root=ROOT / "maps", status=None):
         stamp = cache / f"{region}.json"
         if (stamp.exists() and stamp.read_text(encoding="utf-8") == json.dumps(signature)
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
+            _drop_full_resolution(cache, region)
             available.append(region)
             continue
         if status:
@@ -114,13 +122,13 @@ def build_maps(root=ROOT / "maps", status=None):
             continue
         for factor in LEVELS:
             for array, path in zip((canvas, coverage), cache_paths(cache, region, factor)):
-                level = array if factor == 1 else cv2.resize(
-                    array, (SIZE // factor, SIZE // factor), interpolation=cv2.INTER_AREA)
+                level = cv2.resize(array, (SIZE // factor, SIZE // factor), interpolation=cv2.INTER_AREA)
                 temporary = path.with_name(f"{path.stem}.{time.time_ns()}.tmp.png")
                 if not cv2.imwrite(str(temporary), level, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
                     raise OSError(f"无法写入地图缓存 {path}")
                 temporary.replace(path)
         del canvas, coverage, array, level
+        _drop_full_resolution(cache, region)
         if complete:
             temporary = stamp.with_name(f"{stamp.stem}.{time.time_ns()}.tmp")
             temporary.write_text(json.dumps(signature), encoding="utf-8")
@@ -136,7 +144,7 @@ class MapData:
         self.tiles = cache.parent / "tiles" / region
         self.display = {}
         self.levels = {}
-        for factor in LEVELS[1:]:
+        for factor in LEVELS:
             image, mask = cache_paths(cache, region, factor)
             bgr = read_image(image)
             coverage = read_image(mask, cv2.IMREAD_GRAYSCALE)
@@ -148,10 +156,8 @@ class MapData:
 
     @property
     def image(self):
-        image = read_image(cache_paths(self.cache, self.region, 1)[0])
-        if image is None:
-            raise OSError(f"无法读取地图缓存 {self.region}")
-        return image
+        """整张全分辨率画布（约 200 MB），只给离线测试和工具用；运行时请用 original_crop 取局部。"""
+        return self.original_crop(0, 0, SIZE, SIZE)
 
     def original_crop(self, left, top, right, bottom):
         crop = np.empty((bottom-top, right-left, 3), np.uint8)

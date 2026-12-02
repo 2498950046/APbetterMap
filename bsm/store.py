@@ -1,32 +1,124 @@
-"""本地用户数据的原子保存。"""
+"""本地用户数据：原子保存、自动备份、损坏恢复、字段校验，以及进度导出 / 导入。"""
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import uuid
 
 from .mapdata import ROOT
 
 BEIJING = timezone(timedelta(hours=8))
+EXPORT_KIND = "APbetterMap-progress"
 
 
 def beijing_now():
     return datetime.now(BEIJING).isoformat(timespec="seconds")
 
 
+def _stamp():
+    return datetime.now(BEIJING).strftime("%Y%m%d-%H%M%S")
+
+
+def defaults():
+    return {"done": {}, "markers": {}, "filters": {},
+            "collapsed": False, "hide_done": False, "theme": "dark",
+            "lan": {"enabled": False, "port": 8765}}
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _clean_done(raw):
+    if not isinstance(raw, dict):
+        return {}
+    return {region: sorted({str(i) for i in ids if isinstance(i, (str, int)) and not isinstance(i, bool)})
+            for region, ids in raw.items() if isinstance(region, str) and isinstance(ids, list)}
+
+
+def _clean_markers(raw):
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for region, entries in raw.items():
+        if not isinstance(region, str) or not isinstance(entries, list):
+            continue
+        kept = []
+        for entry in entries:
+            if (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+                    and isinstance(entry.get("name"), str) and _number(entry.get("x")) and _number(entry.get("y"))):
+                kept.append({"id": entry["id"], "name": entry["name"][:60], "x": entry["x"], "y": entry["y"]})
+        result[region] = kept
+    return result
+
+
+def sanitize(raw):
+    """把任意 JSON 内容整理成合法的用户数据；不合法的单项丢掉，不影响其他项。"""
+    data = defaults()
+    if not isinstance(raw, dict):
+        return data
+    data["done"] = _clean_done(raw.get("done"))
+    data["markers"] = _clean_markers(raw.get("markers"))
+    filters = raw.get("filters")
+    if isinstance(filters, dict):
+        data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
+    for key in ("collapsed", "hide_done"):
+        if isinstance(raw.get(key), bool):
+            data[key] = raw[key]
+    if raw.get("theme") in ("dark", "light"):
+        data["theme"] = raw["theme"]
+    lan = raw.get("lan")
+    if isinstance(lan, dict):
+        if isinstance(lan.get("enabled"), bool):
+            data["lan"]["enabled"] = lan["enabled"]
+        port = lan.get("port")
+        if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535:
+            data["lan"]["port"] = port
+    return data
+
+
+def _read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
 class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
         self.path = Path(path)
-        self.data = {"done": {}, "markers": {}, "filters": {},
-                     "collapsed": False, "hide_done": False, "theme": "dark",
-                     "lan": {"enabled": False, "port": 8765}}
-        if self.path.exists():
-            self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
-        self.data.pop("eggs", None)  # 记录蛋功能已移除，清掉旧数据
+        self.backup = self.path.with_name(self.path.name + ".bak")
+        self.notice = ""  # 启动时若发生过恢复，这里给界面一句中文提示
+        self.data = defaults()
+        if not self.path.exists():
+            return
+        try:
+            self.data = sanitize(_read_json(self.path))
+            return
+        except (OSError, ValueError) as error:
+            logging.warning("用户数据读取失败：%s", error)
+        broken = self.path.with_name(f"{self.path.name}.broken-{_stamp()}")
+        try:
+            os.replace(self.path, broken)
+        except OSError:
+            broken = self.path
+        try:
+            self.data = sanitize(_read_json(self.backup))
+            self.notice = f"存档损坏，已从备份恢复（坏文件保存为 {broken.name}）"
+        except (OSError, ValueError):
+            self.notice = f"存档损坏且没有可用备份，已重新开始（坏文件保存为 {broken.name}）"
+        logging.warning(self.notice)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 先把上一份完好的存档留作备份，再原子替换。
+        if self.path.exists():
+            try:
+                _read_json(self.path)
+                shutil.copy2(self.path, self.backup)
+            except (OSError, ValueError):
+                pass
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
@@ -68,3 +160,35 @@ class UserStore:
         self.markers(region).append(entry)
         self.save()
         return entry
+
+    # —— 进度导出 / 导入 ——
+    def export_to(self, path):
+        payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
+                   "done": self.data["done"], "markers": self.data["markers"]}
+        Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return sum(map(len, self.data["done"].values())), sum(map(len, self.data["markers"].values()))
+
+    def import_from(self, path):
+        """合并导入：完成记录取并集，自定义标记按 id 去重（已有的保留）。导入前先另存一份当前存档。"""
+        raw = _read_json(path)
+        if not isinstance(raw, dict) or raw.get("kind") not in (EXPORT_KIND, None):
+            raise ValueError("不是本软件导出的进度文件")
+        incoming = sanitize(raw)
+        if self.path.exists():
+            shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.before-import-{_stamp()}"))
+        new_done = new_markers = 0
+        for region, ids in incoming["done"].items():
+            current = self.done(region)
+            added = set(ids) - current
+            if added:
+                self.data["done"][region] = sorted(current | added)
+                new_done += len(added)
+        for region, entries in incoming["markers"].items():
+            existing = {entry["id"] for entry in self.markers(region)}
+            for entry in entries:
+                if entry["id"] not in existing:
+                    self.markers(region).append(entry)
+                    existing.add(entry["id"])
+                    new_markers += 1
+        self.save()
+        return new_done, new_markers

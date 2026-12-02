@@ -84,7 +84,7 @@ class StoreTests(unittest.TestCase):
             store.data["collapsed"] = True
             store.data["filters"]["宝箱"] = False
             store.save()
-            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["user.json", "user.json.bak"])
             reloaded = UserStore(path)
             self.assertEqual(reloaded.data, store.data)
             self.assertEqual(reloaded.markers("fls"), [marker])

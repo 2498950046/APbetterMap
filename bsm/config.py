@@ -7,7 +7,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from threading import Lock
 
-from .mapdata import ROOT
+from .mapdata import REGIONS, ROOT
 
 DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 5, "region": "auto"}
 PATH = ROOT / "config.json"
@@ -18,7 +18,7 @@ def load():
     try:
         settings = json.loads(PATH.read_text(encoding="utf-8-sig"))
         settings = {**DEFAULTS, **settings}
-        if settings["region"] not in ("auto", "xysg", "fls"):
+        if settings["region"] != "auto" and settings["region"] not in REGIONS:
             settings["region"] = DEFAULTS["region"]
         if not isinstance(settings["geometry"], str):
             settings["geometry"] = DEFAULTS["geometry"]

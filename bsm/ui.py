@@ -208,6 +208,10 @@ class MapWindow:
         self.marker_list = self.make_list(self.marker_tab)
         ttk.Label(self.marker_tab, text="提示：在地图空白处右键也能添加", style="Muted.TLabel",
                   padding=(2, 6, 0, 0)).pack(anchor="w", side="bottom")
+        progress_row = ttk.Frame(self.marker_tab)
+        progress_row.pack(fill="x", side="bottom", pady=(8, 0))
+        Pill(progress_row, self.export_progress, "⇩ 导出进度").pack(side="left")
+        Pill(progress_row, self.import_progress, "⇧ 导入进度").pack(side="left", padx=6)
 
         card = tk.Frame(self.sidebar, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         card.pack(fill="x", pady=(8, 0))
@@ -315,6 +319,40 @@ class MapWindow:
         self.dirty_layers = True
         self.refresh_nearby()
         self.request_draw()
+
+    def export_progress(self):
+        """导出完成记录和自定义标记（用户点按钮才弹出保存对话框）。"""
+        from tkinter import filedialog
+        from .store import beijing_now
+        name = f"APbetterMap进度-{beijing_now()[:10]}.json"
+        path = filedialog.asksaveasfilename(parent=self.root, title="导出进度", initialfile=name,
+                                            defaultextension=".json", filetypes=[("进度文件", "*.json")])
+        if not path:
+            return
+        try:
+            done, markers = self.store.export_to(path)
+            self.status.set(f"已导出进度：{done} 个完成记录、{markers} 个自定义标记")
+        except OSError:
+            logging.exception("导出进度失败")
+            self.status.set("导出进度失败，请换个位置再试")
+
+    def import_progress(self):
+        """导入并合并进度：只会新增，不会删掉现有记录；导入前自动另存一份当前存档。"""
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.root, title="导入进度",
+                                          filetypes=[("进度文件", "*.json")])
+        if not path:
+            return
+        try:
+            done, markers = self.store.import_from(path)
+        except (OSError, ValueError) as error:
+            logging.warning("导入进度失败：%s", error)
+            self.status.set("导入失败：不是有效的进度文件")
+            return
+        self.refresh_extras()
+        self.layers_changed()
+        self.select_point(None)
+        self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
 
     def schedule_save(self):
         if self.save_pending is None:
@@ -490,6 +528,10 @@ class MapWindow:
 
     def show(self, previous=None):
         previous = previous or foreground()
+        if self.store.notice:  # 存档损坏并已恢复：在详情卡里常驻提示，直到选中点位
+            self.detail_title.configure(text="⚠ 存档已恢复" if "已从备份恢复" in self.store.notice
+                                        else "⚠ 存档已重置")
+            self.detail.set(self.store.notice)
         with suppress_startup_activation():
             self.root.update_idletasks()
             child = self.root.winfo_id()
@@ -505,11 +547,31 @@ class MapWindow:
                 previous_style = set_noactivate(hwnd, True)
                 dark_title(hwnd, C.name == "dark")
             show_window(hwnd, 4)  # SW_SHOWNOACTIVATE
-        self.root.after(1000, lambda: set_noactivate(hwnd, previous_style))
+        restored = []
+
+        def restore_style():
+            if not restored:
+                restored.append(True)
+                set_noactivate(hwnd, previous_style)
+
+        self.root.after(1000, restore_style)
         # 兜底：启动后 3 秒内如果系统仍把前台给了本窗口（用户没点它），把前台还给原窗口（通常是游戏）。
+        # 用户一旦在本窗口点鼠标或按键，就说明是主动来用地图，立刻停止兜底并让窗口正常获得焦点。
         deadline = perf_counter() + 3
+        touched = []
+
+        def on_user_input(_):
+            if not touched:
+                touched.append(True)
+                restore_style()
+                set_foreground(hwnd)
+
+        for sequence in ("<ButtonPress>", "<KeyPress>"):
+            self.root.bind_all(sequence, on_user_input, add="+")
 
         def guard():
+            if touched:
+                return
             if (previous and previous != hwnd and foreground() in (hwnd, None, 0)
                     and not mouse_down() and is_window(previous)):
                 set_foreground(previous)
