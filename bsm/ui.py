@@ -12,6 +12,7 @@ import webbrowser
 
 from PIL import Image, ImageTk
 
+from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
@@ -64,9 +65,10 @@ def geometry_on_screen(geometry):
 DONE_RADIUS_METERS = 20
 DONE_UNDO_SECONDS = 10
 DONE_FEEDBACK_MS = 2000
+AUTO_DONE_LABEL = "自动标记完成（宝箱/解谜/星律等）"
 
 
-def nearest_done_candidate(index, fix, region, filters, done):
+def nearest_done_candidate(index, fix, region, filters, done, *, radius=DONE_RADIUS_METERS):
     meters = METERS_PER_PIXEL.get(region)
     if index is None or fix is None or fix.region != region or meters is None:
         return None
@@ -74,9 +76,17 @@ def nearest_done_candidate(index, fix, region, filters, done):
     if nearby:
         point, pixels, _ = nearby[0]
         distance = pixels * meters
-        if distance <= DONE_RADIUS_METERS:
+        if distance <= radius:
             return point, distance
     return None
+
+
+def nearest_auto_candidate(index, fix, region, filters, done, hint):
+    if index is None or fix is None or fix.region != region:
+        return None
+    allowed = CATEGORIES_BY_HINT.get(hint, CATEGORIES_BY_HINT[None])
+    visible = {p.category: p.category in allowed and enabled(p.category, filters) for p in index.points}
+    return nearest_done_candidate(index, fix, region, visible, done, radius=AUTO_RADIUS)
 
 
 class MapWindow:
@@ -102,6 +112,9 @@ class MapWindow:
         self.hotkey = hotkey
         self.done_hotkey = done_hotkey if done_hotkey is not None else GlobalHotkey(binding_id=2)
         self.last_hotkey_mark = self.done_flash = self.done_feedback_timer = None
+        self.auto_marked = set()
+        self.auto_undone = {}
+        self.auto_done_buttons = []
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay.coverage = self.visible_coverage
@@ -109,6 +122,7 @@ class MapWindow:
         self.overlay.catches = self.map_catches
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
+        self.sync_auto_done()
         self.draw_mode = None          # None / "pen" / "eraser"：画线模式
         self.pen_color = DRAW_COLORS[0]
         self.route_limit_until = 0
@@ -371,6 +385,7 @@ class MapWindow:
         self.add_marker_button = Pill(self.marker_tab, lambda: self.edit_marker(*self.center),
                                       "＋ 在视图中心添加标记", kind="primary")
         self.add_marker_button.pack(fill="x", pady=(0, 8))
+        self.add_auto_done_button(self.marker_tab).pack(fill="x", pady=(0, 8))
         self.editor = ttk.Frame(self.marker_tab)
         self.marker_name = tk.StringVar()
         self.marker_field = SearchField(self.editor, self.marker_name, "标记名称")
@@ -876,6 +891,7 @@ class MapWindow:
         self.sweep = SweepTracker.from_data(self.store.data["sweep"])
         self.sweep_stats_cache.clear()
         self.sync_sweep_worker()
+        self.sync_auto_done()
         self.sweep_changed()
         self.refresh_catch_viewer()
         self.drawings_dirty = True
@@ -1163,6 +1179,8 @@ class MapWindow:
     def toggle_completion(self, point):
         is_done = point.id not in self.done
         self.store.set_done(self.region, point.id, is_done)
+        if not is_done:
+            self.remember_auto_undo(self.region, point.id)
         self.undo_stack.append((self.region, point.id, not is_done))
         self.schedule_save()
         self.refresh_completion(is_done and self.selected == point)
@@ -1191,6 +1209,27 @@ class MapWindow:
             return
         self.show_done_feedback(f"附近 {DONE_RADIUS_METERS} 米内没有未完成的点", now)
 
+    def mark_auto_done(self, generation, fix, hint, sampled):
+        now = perf_counter()
+        if (not self.store.data["auto_done"] or generation != self.generation
+                or now - sampled > FIX_MAX_AGE):
+            return
+        excluded = self.done | self.auto_undone.get(self.region, set())
+        candidate = nearest_auto_candidate(self.pois.get(self.region), fix, self.region,
+                                           self.store.data["filters"], excluded, hint)
+        if candidate is None:
+            logging.debug("自动标记：附近没有匹配的未完成点（%s）", hint)
+            return
+        point, distance = candidate
+        self.toggle_completion(point)
+        self.auto_marked.add((self.region, point.id))
+        self.last_hotkey_mark = now, self.undo_stack[-1], point
+        self.show_done_feedback(f"✓ 自动标记：{point.name}（{distance:.0f} 米）", now, point)
+
+    def remember_auto_undo(self, region, point_id):
+        if (region, point_id) in getattr(self, "auto_marked", ()):
+            self.auto_undone.setdefault(region, set()).add(point_id)
+
     def undo_hotkey_mark(self, now):
         if self.last_hotkey_mark is None:
             return False
@@ -1203,6 +1242,7 @@ class MapWindow:
                 del self.undo_stack[index]
                 self.last_hotkey_mark = None
                 self.store.set_done(self.region, point.id, False)
+                self.remember_auto_undo(self.region, point.id)
                 self.schedule_save()
                 self.refresh_completion(False)
                 self.show_done_feedback(f"已取消完成：{point.name}", now, point)
@@ -1235,6 +1275,8 @@ class MapWindow:
             return "break"
         region, point_id, was_done = self.undo_stack.pop()
         self.store.set_done(region, point_id, was_done)
+        if not was_done:
+            self.remember_auto_undo(region, point_id)
         self.store.save()
         index = self.pois.get(region)
         name = next((p.name for p in index.points if p.id == point_id), "点位") if index else "点位"
@@ -1835,6 +1877,7 @@ class MapWindow:
                 self.add_hotkey_button(line, key, background=C.PANEL).pack(side="right")
                 text(card, variable=notice, muted=True).pack(anchor="w")
             text(card, "主窗口里选中点位后按空格也能标记完成", muted=True).pack(anchor="w", pady=(6, 0))
+            self.add_auto_done_button(card, C.PANEL).pack(anchor="w", pady=(6, 0))
         Pill(card, lambda: self.toggle_quick_card(kind), "关闭", compact=True,
              background=C.PANEL).pack(anchor="e", pady=(8, 0))
         return card
@@ -1990,6 +2033,28 @@ class MapWindow:
         self.topmost_button.update_label("📌", enabled)
         self.schedule_save()
 
+    def add_auto_done_button(self, parent, background=None):
+        button = Pill(parent, self.toggle_auto_done, compact=True, background=background)
+        self.auto_done_buttons.append(button)
+        button.update_label(AUTO_DONE_LABEL, self.store.data["auto_done"])
+        return button
+
+    def toggle_auto_done(self):
+        self.store.data["auto_done"] = not self.store.data["auto_done"]
+        self.sync_auto_done()
+        self.schedule_save()
+
+    def sync_auto_done(self):
+        active = self.store.data["auto_done"]
+        for button in self.auto_done_buttons:
+            button.update_label(AUTO_DONE_LABEL, active)
+        self.publish_auto_done_options()
+
+    def publish_auto_done_options(self):
+        overlay = self.overlay
+        occludes = overlay.shown and (not overlay.settings["exclude_capture"] or overlay.affinity_error)
+        self.worker.auto_done_options = self.store.data["auto_done"], overlay.rect if occludes else None
+
     def poll_overlay(self, now):
         while True:
             try:
@@ -2013,6 +2078,7 @@ class MapWindow:
                 self.mark_nearby_done(now)
         self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
                             self.visible_pins, self.overlay_revision)
+        self.publish_auto_done_options()
         if self.startup_hotkey_pending:
             self.startup_hotkey_pending = False
             if not self.overlay.shown:
@@ -2220,6 +2286,8 @@ class MapWindow:
                 break
             if self.store.set_done(region, point_id, done):
                 self.undo_stack.append((region, point_id, not done))
+                if not done:
+                    self.remember_auto_undo(region, point_id)
                 changed = True
         if changed:
             self.schedule_save()
@@ -2352,6 +2420,8 @@ class MapWindow:
                         self.sweep_changed()
                 elif event == "sweep_catch":
                     self.record_catch(*payload)
+                elif event == "auto_done":
+                    self.mark_auto_done(*payload)
                 elif event == "frame":
                     generation, fix, state, elapsed, fps, heading = payload
                     if generation != self.generation:

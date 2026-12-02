@@ -5,6 +5,7 @@ from queue import SimpleQueue
 import re
 from tempfile import TemporaryDirectory
 from threading import Lock
+from time import perf_counter
 from tkinter import filedialog
 import tkinter as tk
 from types import SimpleNamespace
@@ -221,6 +222,29 @@ class UISmokeTests(unittest.TestCase):
         self.select(self.win.region_picker, REGION)
         self.emit(("frame", (self.win.generation, FIX, "已定位", 4, 5, 90)))
         self.assertEqual(self.win.fix, FIX)
+
+    def test_auto_done_event_and_marker_toggle(self):
+        window = self.win
+        self.locate()
+        chest = Point("auto-chest", "测试宝箱", "宝箱", FIX.x, FIX.y)
+        book = Point("auto-book", "测试书籍", "阅读物", FIX.x, FIX.y)
+        astraxiom = Point("auto-astraxiom", "测试星律", "星律", FIX.x, FIX.y)
+        letter = Point("auto-letter", "测试信件", "信件", FIX.x + 1, FIX.y)
+        self.emit(("pois", {REGION: POIIndex([chest, book, astraxiom, letter])}))
+        self.emit(("auto_done", (window.generation, FIX, "chest", perf_counter())))
+        self.assertEqual(window.done, {chest.id})
+        self.assertEqual(window.done_feedback.get(), "✓ 自动标记：测试宝箱（0 米）")
+        window.undo_last()
+        self.assertEqual(window.done, set())
+        self.emit(("auto_done", (window.generation, FIX, "reading", perf_counter())))
+        self.assertEqual(window.done, {book.id})
+        self.emit(("auto_done", (window.generation, FIX, "astraxiom", perf_counter())))
+        self.assertEqual(window.done, {book.id, astraxiom.id})
+        window.show_tab("markers")
+        window.auto_done_buttons[0].command()
+        self.assertFalse(self.worker.auto_done_options[0])
+        self.emit(("auto_done", (window.generation, FIX, "reading", perf_counter())))
+        self.assertEqual(window.done, {book.id, astraxiom.id})
 
     def test_toolbar_overlay_hotkeys_theme_and_tooltip(self):
         w = self.win

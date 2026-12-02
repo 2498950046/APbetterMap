@@ -62,7 +62,7 @@ class WinOcr:
     def disable(self):
         if not self._failed:
             self._failed = True
-            logging.warning("Windows 简体中文 OCR 不可用，已停用自动抓捕识别")
+            logging.warning("Windows 简体中文 OCR 不可用，已停用自动抓捕识别和自动标记完成")
 
     @property
     def unavailable(self):

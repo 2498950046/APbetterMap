@@ -43,7 +43,7 @@ def sweep_defaults():
 
 
 def defaults():
-    return {"done": {}, "markers": {}, "filters": {},
+    return {"done": {}, "markers": {}, "filters": {}, "auto_done": True,
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "show_explored": True, "explore_paused": False,
@@ -223,7 +223,7 @@ def sanitize(raw):
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
-    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused"):
+    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused", "auto_done"):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
     if "scan_meters" in raw:
@@ -377,6 +377,7 @@ class UserStore:
     def export_to(self, path):
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
                    "done": self.data["done"], "markers": self.data["markers"],
+                   "auto_done": self.data["auto_done"],
                    "drawings": self.data["drawings"],
                    "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]},
                    "explored": {region: encoded for region in REGIONS
@@ -408,6 +409,8 @@ class UserStore:
                     self.data[key].update(incoming[key])
                 else:
                     self.data[key] = incoming[key]
+        elif isinstance(raw.get("auto_done"), bool):
+            self.data["auto_done"] = incoming["auto_done"]
         for region, ids in incoming["done"].items():
             current = self.done(region)
             added = set(ids) - current

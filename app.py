@@ -17,6 +17,10 @@ from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
+from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
+                         exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
+                         pickup_text_band, read_exp)
+from bsm.overlay import intersects_roi
 from bsm.mount import MountMonitor, detect_mount_state
 from bsm.poi import FILES, POIIndex
 from bsm.locator import Matcher, SCALES, Tracker
@@ -33,6 +37,7 @@ class LiveWorker:
         self.selection = SimpleQueue()
         self.stop = Event()
         self.sweep_active = Event()
+        self.auto_done_options = False, None
         self.asset_stop = Event()
         self.asset_thread = None
         self.asset_results = SimpleQueue()
@@ -275,6 +280,11 @@ class LiveWorker:
                     logging.debug("刷奇波抓屏失败", exc_info=True)
             elif sweep.active:
                 sweep.reset()
+            try:
+                sweep.sample_auto(start, snapshot, fix if located else None, generation,
+                                  self.auto_done_options)
+            except (OSError, cv2.error):
+                logging.debug("自动标记抓屏失败", exc_info=True)
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
@@ -288,7 +298,62 @@ class SweepSampler:
         self.catch = CatchMonitor()
         self.ocr = WinOcr()
         self.context = None
+        self.auto_context = None
         self.reset()
+
+    def sample_auto(self, now, snapshot, fix, generation, options):
+        enabled, overlay_rect = options
+        hwnd, client, _ = snapshot
+        context = hwnd, client[2:] if client else None, generation, enabled
+        if context != self.auto_context:
+            self.auto_context = context
+            self.auto = AutoMarkMonitor()
+            self.auto_fix = self.auto_start_fix = None
+            self.next_exp = self.next_pickup = 0
+        if not enabled or not client or self.ocr.unavailable:
+            return
+        if fix is not None:
+            self.auto_fix = now, fix
+        fresh = self.auto_fix is not None and now - self.auto_fix[0] <= FIX_MAX_AGE
+        if not fresh:
+            self.auto.finish(now, next_episode=True)
+            self.auto_start_fix = None
+            if self.auto.pending_puzzle is None:
+                return
+        size = client[2:]
+        if now >= self.next_exp:
+            self.next_exp = now + EXP_INTERVAL
+            crop = self.capture.grab_client(region=exp_popup_region(*size))
+            if crop is None:
+                self.auto.pending_puzzle = None
+                return
+            visible = has_exp_badge(crop) and read_exp(crop, self.ocr.recognize) is not None
+            started = self.auto.observe(now, visible, self.auto_fix[0] if fresh else None)
+            puzzle = self.auto.finish_puzzle(now)
+            if puzzle is not None:
+                self.events.put(("auto_done", (generation, puzzle[1], "puzzle_loot", now)))
+            event = self.auto.finish(now, next_episode=started)
+            if event and self.auto_start_fix is not None:
+                self.events.put(("auto_done", (generation, self.auto_start_fix, event[2], now)))
+                self.auto_start_fix = None
+            if started:
+                self.auto.start(now)
+                self.auto_start_fix = self.auto_fix[1]
+        if fresh and now >= self.next_pickup:
+            self.next_pickup = now + TOAST_INTERVAL
+            left = pickup_region(*size)
+            left_screen = left[0] + client[0], left[1] + client[1], *left[2:]
+            if overlay_rect is not None and intersects_roi(overlay_rect, left_screen, margin=0):
+                return
+            pickup = self.capture.grab_client(region=left)
+            if pickup is None:
+                return
+            band = pickup_text_band(pickup)
+            if has_pickup_text(band):
+                hint = self.auto.observe_toast(now, classify_toasts(self.ocr.recognize(band)),
+                                               self.auto_fix[1])
+                if hint:
+                    self.events.put(("auto_done", (generation, self.auto_fix[1], hint, now)))
 
     def reset(self):
         self.active = False

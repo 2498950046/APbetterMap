@@ -228,7 +228,7 @@ class Capture:
             return down, tapped
         return None
 
-    def grab_client(self, mount_only=False):
+    def grab_client(self, mount_only=False, *, region=None):
         hwnd, client, _ = self.window_snapshot
         if not hwnd or not client or foreground() != hwnd:
             return None
@@ -236,6 +236,9 @@ class Capture:
         if mount_only:
             x, y = mount_crop(width, height)
             left, top, width, height = left + x, top + y, width - x, height - y
+        elif region is not None:
+            x, y, width, height = region
+            left, top = left + x, top + y
         from mss.exception import ScreenShotError
         try:
             return self._grab(dict(left=left, top=top, width=width, height=height))
