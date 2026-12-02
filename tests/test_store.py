@@ -5,10 +5,23 @@ import unittest
 from unittest import mock
 
 from bsm import config
-from bsm.store import UserStore, sanitize
+from bsm.store import UserStore, overlay_defaults, sanitize
 
 
 class StoreTests(unittest.TestCase):
+    def test_overlay_settings(self):
+        self.assertEqual(sanitize({})["overlay"], overlay_defaults())
+        self.assertFalse(sanitize({})["main_topmost"])
+        result = sanitize({"main_topmost": True, "overlay": {
+            "enabled": True, "exclude_capture": "yes", "x": -1, "y": float("nan"),
+            "w": 90, "h": 800, "opacity": 2, "zoom": False, "hotkey": " q "}})
+        self.assertTrue(result["main_topmost"])
+        self.assertEqual(result["overlay"], {
+            "enabled": True, "exclude_capture": False, "x": 0.0, "y": .32,
+            "w": 160, "h": 600, "opacity": 1.0, "zoom": .5, "hotkey": "Q"})
+        self.assertEqual(sanitize({"overlay": {"hotkey": "ß", "opacity": .1, "w": False}})["overlay"],
+                         {**overlay_defaults(), "opacity": .3})
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.path = Path(self.dir.name) / "user.json"

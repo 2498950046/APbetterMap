@@ -163,10 +163,15 @@ class Capture:
         self.invisible_since = None
         self.client_key = None
         self.circle = None
+        self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
 
     def close(self):
         self.screen.close()
+
+    @property
+    def window_snapshot(self):
+        return self._window_snapshot
 
     def report(self, state, now):
         if state != "小地图不可见" or foreground() != self.hwnd:
@@ -200,6 +205,7 @@ class Capture:
         client = window_client(self.hwnd)
         if client is None:
             self.client_key = None
+            self._window_snapshot = (self.hwnd, None, None)
             return None, "未找到游戏"
         left, top, width, height = client
         key = self.hwnd, width, height
@@ -220,6 +226,8 @@ class Capture:
             calibrating()
             self._calibrate(*client, size)
         roi, padding = capture_roi(*client, self.circle)
+        screen_roi = tuple(roi[k] for k in ("left", "top", "width", "height")) if roi else None
+        self._window_snapshot = (self.hwnd, client, screen_roi)
         if roi is None:
             return None, "小地图不可见"
         center = w.POINT(roi["left"] + roi["width"]//2, roi["top"] + roi["height"]//2)

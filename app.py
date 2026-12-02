@@ -148,6 +148,7 @@ class LiveWorker:
         pending = None
         last_time = None
         previous_state = None
+        previous_window = (None, None, None)
         while not self.stop.is_set():
             start = perf_counter()
             if self.assets_finished():
@@ -176,6 +177,10 @@ class LiveWorker:
                 if previous_state != "抓屏失败":
                     logging.exception("抓屏失败")
                 frame, capture_state = None, "抓屏失败"
+            snapshot = capture.window_snapshot
+            if snapshot != previous_window:
+                previous_window = snapshot
+                self.events.put(("roi", snapshot))
             was_visible = tracker.visible
             fix, state, _ = tracker.step(frame, start)
             if tracker.visible != was_visible or (pending and fix):
@@ -280,6 +285,8 @@ def main():
     import tkinter as tk
     from bsm.ui import MapWindow
     settings = load()
+    from bsm.hotkey import GlobalHotkey
+    hotkey = GlobalHotkey()
     try:
         from bsm.capture import foreground
         previous = foreground()  # 启动前的前台窗口（通常是游戏），稍后还给它
@@ -296,12 +303,15 @@ def main():
             root.iconbitmap(default=str(icon))
         worker = LiveWorker(float(settings["hz"]),
                             None if settings["region"] == "auto" else settings["region"])
-        window = MapWindow(root, settings, worker, make_lan)
+        window = MapWindow(root, settings, worker, make_lan, hotkey)
         window.show(previous)
+        hotkey.start(window.overlay.settings["hotkey"])
         Thread(target=worker.run, daemon=True, name="地图定位").start()
         root.mainloop()
     except Exception:
         logging.exception("蓝原更好的地图启动失败")
+    finally:
+        hotkey.stop()
 
 
 if __name__ == "__main__":

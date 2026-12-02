@@ -10,6 +10,7 @@ import tempfile
 import uuid
 
 from .mapdata import ROOT
+from .hotkey import parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
 EXPORT_KIND = "APbetterMap-progress"
@@ -23,10 +24,16 @@ def _stamp():
     return datetime.now(BEIJING).strftime("%Y%m%d-%H%M%S")
 
 
+def overlay_defaults():
+    return {"enabled": False, "x": .025, "y": .32, "w": 0, "h": 0,
+            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M"}
+
+
 def defaults():
     return {"done": {}, "markers": {}, "filters": {},
             "collapsed": False, "hide_done": False, "theme": "dark",
-            "lan": {"enabled": False, "port": 8765}}
+            "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
+            "main_topmost": False}
 
 
 def _number(value):
@@ -66,7 +73,7 @@ def sanitize(raw):
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
-    for key in ("collapsed", "hide_done"):
+    for key in ("collapsed", "hide_done", "main_topmost"):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
     if raw.get("theme") in ("dark", "light"):
@@ -78,6 +85,21 @@ def sanitize(raw):
         port = lan.get("port")
         if isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535:
             data["lan"]["port"] = port
+    overlay = raw.get("overlay")
+    if isinstance(overlay, dict):
+        target = data["overlay"]
+        for key in ("enabled", "exclude_capture"):
+            if isinstance(overlay.get(key), bool):
+                target[key] = overlay[key]
+        for key, low, high in (("x", 0, 1), ("y", 0, 1), ("opacity", .3, 1), ("zoom", .08, 5)):
+            value = overlay.get(key)
+            if _number(value):
+                target[key] = float(min(high, max(low, value)))
+        for key in ("w", "h"):
+            value = overlay.get(key)
+            if type(value) is int and value > 0:
+                target[key] = min(600, max(160, value))
+        target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
     return data
 
 

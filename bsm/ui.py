@@ -15,11 +15,13 @@ from PIL import ImageTk
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
+from .hotkey import parse_hotkey
 from .mapdata import REGIONS, SIZE
+from .overlay import OverlayWindow, WARNING
 from .poi import Point, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
-from .store import UserStore
+from .store import UserStore, overlay_defaults
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
@@ -32,9 +34,13 @@ ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责�
 
 
 class MapWindow:
-    def __init__(self, root, settings, worker, lan_factory):
+    def __init__(self, root, settings, worker, lan_factory, hotkey):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
+        self.hotkey = hotkey
+        self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
+        self.overlay_snapshot = (None, None, None)
+        self.overlay_revision = 0
         self.maps = {}
         self.pois = {}
         self.choice = settings["region"] if settings["region"] in CHOICES else "auto"
@@ -73,38 +79,62 @@ class MapWindow:
         except tk.TclError:
             root.geometry("840x650-30+80")
         root.minsize(330, 250)
+        root.wm_attributes("-topmost", self.store.data["main_topmost"])
         top = ttk.Frame(root, padding=(8, 7, 8, 6))
         top.pack(fill="x")
         self.sidebar_button = Pill(top, self.toggle_sidebar, compact=True)
-        self.sidebar_button.grid(row=0, column=0, sticky="w")
         self.region_picker = Segmented(top, CHOICES.items(), self.choose, self.choice)
-        self.region_picker.grid(row=0, column=1, sticky="w", padx=8)
         self.follow_button = Pill(top, self.toggle_follow)
-        self.follow_button.grid(row=0, column=2, sticky="w")
         actions = ttk.Frame(top)
         Pill(actions, self.recenter, "⌖ 回到当前位置").pack(side="left", padx=(6, 6))
         for label, steps in (("−", -2), ("+", 2)):
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
-        actions.grid(row=0, column=3, sticky="w")
         appearance = ttk.Frame(top)
-        appearance.grid(row=0, column=5, sticky="e")
         self.lan_button = Pill(appearance, self.toggle_lan, "📱 手机", compact=True)
         self.lan_button.pack(side="left", padx=(0, 4))
         self.theme_button = Pill(appearance, self.toggle_theme, compact=True)
         self.theme_button.pack(side="left", padx=(0, 8))
         self.update_theme_button()
+        overlay_actions = ttk.Frame(top)
+        self.overlay_button = Pill(overlay_actions, self.open_overlay_card, "🗗 悬浮窗", compact=True)
+        self.overlay_button.pack(side="left", padx=(0, 4))
+        self.topmost_button = Pill(overlay_actions, self.toggle_topmost, "📌 置顶", compact=True)
+        self.topmost_button.pack(side="left", padx=(0, 4))
+        self.topmost_button.update_label("📌 置顶", self.store.data["main_topmost"])
         self.chip = StatusChip(top)
-        self.chip.grid(row=0, column=6, sticky="e")
-        top.columnconfigure(4, weight=1)
-        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, appearance,
-                 self.chip)
+        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, overlay_actions,
+                 appearance, self.chip)
+        toolbar_layout = None
 
         def arrange_toolbar(event):
-            width = sum(w.winfo_reqwidth() for w in fixed) + 40
-            narrow = event.width < width
-            actions.grid_configure(row=1 if narrow else 0, column=0 if narrow else 3,
-                                   columnspan=3 if narrow else 1, pady=(5, 0) if narrow else 0)
+            nonlocal toolbar_layout
+            row = used = 0
+            layout = []
+            for widget in fixed:
+                width = widget.winfo_reqwidth() + (16 if widget is self.region_picker else 0)
+                if used and used+width > event.width-16:
+                    row, used = row+1, 0
+                layout.append(row)
+                used += width
+            if layout == toolbar_layout:
+                return
+            toolbar_layout = layout
+            # Pack each row independently to avoid shared grid columns stretching wrapped rows.
+            for widget in fixed:
+                widget.pack_forget()
+            for band in toolbar_rows:
+                band.pack_forget()
+            for i in range(row+1):
+                toolbar_rows[i].pack(fill="x", pady=(5 if i else 0, 0))
+            for widget, i in zip(fixed, layout):
+                widget.pack(in_=toolbar_rows[i], side="right" if widget is self.chip else "left",
+                            padx=8 if widget is self.region_picker else 0)
+                # 行容器是后创建的，堆叠顺序在按钮之上，会把按钮整个盖住；把按钮提到最上层。
+                # 注意：Canvas 的 .lift() 被改写成了画布元素的 tag_raise，这里必须用 Tk 原生的 raise。
+                widget.tk.call("raise", widget._w, toolbar_rows[i]._w)
+
+        toolbar_rows = [ttk.Frame(top) for _ in fixed]
         top.bind("<Configure>", arrange_toolbar)
         tk.Frame(root, height=1, bg=C.BORDER).pack(fill="x")
 
@@ -127,7 +157,7 @@ class MapWindow:
         self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
                                  background=C.STATUS)
 
-        body = ttk.Frame(root)
+        body = self.body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
         self.sidebar = ttk.Frame(body, width=round(290 * widgets.SCALE), padding=(8, 8, 8, 6))
         self.sidebar.pack_propagate(False)
@@ -136,6 +166,7 @@ class MapWindow:
         self.canvas.pack(side="right", fill="both", expand=True)
         self.build_assets_card()
         self.build_lan_card()
+        self.build_overlay_card()
         self.sidebar_edge = tk.Frame(body, width=1, bg=C.BORDER)
         self.layout_sidebar()
         self.refresh_extras()
@@ -329,6 +360,7 @@ class MapWindow:
         self.layers_changed()
 
     def layers_changed(self):
+        self.overlay_revision += 1
         self.lan_dirty = True
         self.schedule_save()
         self.rebuild_filters()
@@ -386,11 +418,12 @@ class MapWindow:
     def done(self):
         return self.store.done(self.region)
 
-    def extra_points(self):
+    def extra_points(self, region=None):
         return [Point(entry["id"], entry["name"], "自定义标记", entry["x"], entry["y"])
-                for entry in self.store.markers(self.region)]
+                for entry in self.store.data["markers"].get(region or self.region, ())]
 
     def refresh_extras(self, refresh_search=True):
+        self.overlay_revision += 1
         self.lan_dirty = True
         extras = self.extra_points()
         markers = [p for p in extras if p.category == "自定义标记"]
@@ -524,6 +557,7 @@ class MapWindow:
             self.undo_button.pack_forget()
 
     def refresh_completion(self, hide_selected):
+        self.overlay_revision += 1
         self.lan_dirty = True
         self.update_undo_button()
         self.select_point(None if hide_selected and self.hide_done.get() else self.selected)
@@ -885,6 +919,190 @@ class MapWindow:
     def close_lan_card(self):
         self.lan_card.place_forget()
 
+    def build_overlay_card(self):
+        card = self.overlay_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
+                                            highlightthickness=1, padx=14, pady=10)
+        cfg = self.overlay.settings
+        self.overlay_enabled = tk.BooleanVar(value=cfg["enabled"])
+        self.overlay_excluded = tk.BooleanVar(value=cfg["exclude_capture"])
+        self.overlay_letter = tk.StringVar(value=cfg["hotkey"])
+        self.overlay_opacity = tk.StringVar()
+        self.overlay_zoom_text = tk.StringVar()
+        self.overlay_key_notice = tk.StringVar()
+        self.overlay_notice = tk.StringVar()
+        self.overlay_banner = ttk.Label(self.root, textvariable=self.overlay_notice, style="Status.TLabel",
+                                        wraplength=310, justify="left")
+
+        def label(parent, text=None, variable=None, muted=False, bold=False):
+            return tk.Label(parent, text=text, textvariable=variable, bg=C.PANEL,
+                            fg=C.MUTED if muted else C.TEXT, anchor="w", justify="left",
+                            font=("Microsoft YaHei UI", 13 if bold else 9, "bold" if bold else "normal"))
+
+        def row():
+            frame = tk.Frame(card, bg=C.PANEL)
+            frame.pack(fill="x", pady=3)
+            return frame
+
+        label(card, "悬浮小地图", bold=True).pack(anchor="w")
+        intro = label(card, "设置卡片开着时悬浮窗会一直显示，方便边看边调；关闭卡片后只在游戏在前台时显示。",
+                      muted=True)
+        intro.pack(anchor="w", pady=(2, 6))
+        line = row()
+        self.overlay_toggle = Pill(line, lambda: self.set_overlay_enabled(not self.overlay.settings["enabled"]),
+                                   "显示悬浮窗", background=C.PANEL)
+        self.overlay_toggle.pack(side="left")
+        self.overlay_edit = Pill(line, self.toggle_overlay_edit, "调整位置", kind="primary", background=C.PANEL)
+        self.overlay_edit.pack(side="left", padx=6)
+        Pill(line, self.reset_overlay, "恢复默认位置", background=C.PANEL).pack(side="left")
+        tip = label(card, "调整位置：直接拖动悬浮窗，拖右下角改大小，滚轮调透明度；调好点「锁定」。", muted=True)
+        tip.pack(anchor="w", pady=(0, 4))
+        card.bind("<Configure>", lambda event: [w.configure(wraplength=max(1, event.width - 30))
+                                                for w in (intro, tip)])
+        line = row()
+        label(line, variable=self.overlay_zoom_text).pack(side="left")
+        for text, multiplier in (("−", 1/1.25), ("+", 1.25)):
+            Pill(line, lambda n=multiplier: self.zoom_overlay(n), text, compact=True,
+                 background=C.PANEL).pack(side="left", padx=(6, 0))
+        label(line, variable=self.overlay_opacity).pack(side="left", padx=(18, 0))
+        for text, delta in (("−", -.05), ("+", .05)):
+            Pill(line, lambda n=delta: self.change_overlay_opacity(n), text, compact=True,
+                 background=C.PANEL).pack(side="left", padx=(6, 0))
+        line = row()
+        self.overlay_exclude_button = Pill(line, self.toggle_overlay_exclusion, "对截屏隐身",
+                                           background=C.PANEL)
+        self.overlay_exclude_button.pack(side="left")
+        label(line, "  开启后录屏 / 直播也看不到悬浮窗", muted=True).pack(side="left")
+        line = row()
+        label(line, "开关快捷键  Ctrl + Alt +").pack(side="left")
+        entry = tk.Entry(line, width=3, textvariable=self.overlay_letter, bg=C.FIELD, fg=C.TEXT,
+                         insertbackground=C.TEXT, relief="flat", justify="center",
+                         font=("Microsoft YaHei UI", 10))
+        entry.pack(side="left", padx=6, ipady=3)
+        entry.bind("<Return>", self.apply_overlay_key)
+        Pill(line, self.apply_overlay_key, "应用", compact=True, background=C.PANEL).pack(side="left")
+        label(card, variable=self.overlay_key_notice, muted=True).pack(anchor="w")
+        Pill(card, self.close_overlay_card, "关闭", background=C.PANEL).pack(anchor="w", pady=(6, 0))
+        self.sync_overlay_controls()
+
+    def open_overlay_card(self):
+        """只打开设置卡片（不再顺手切换开关）；卡片开着时悬浮窗作为预览一直显示。"""
+        if not self.overlay.settings["enabled"]:
+            self.set_overlay_enabled(True)
+        self.overlay.preview = True
+        self.overlay_card.place(relx=.5, rely=.5, anchor="center", width=min(470, max(300, self.canvas.winfo_width()-16)))
+        self.overlay_card.lift()
+        self.overlay_changed()
+
+    def close_overlay_card(self):
+        self.overlay.preview = False
+        self.overlay_card.place_forget()
+        self.overlay_changed()
+
+    def sync_overlay_controls(self):
+        cfg = self.overlay.settings
+        enabled = cfg["enabled"]
+        self.overlay_enabled.set(enabled)
+        self.overlay_button.update_label("🗗 悬浮窗", enabled)
+        self.overlay_toggle.update_label("● 已显示" if enabled else "○ 已隐藏", enabled)
+        self.overlay_edit.update_label("锁定" if self.overlay.editing else "调整位置")
+        self.overlay_exclude_button.update_label(("● " if cfg["exclude_capture"] else "○ ") + "对截屏隐身",
+                                                 cfg["exclude_capture"])
+        self.overlay_opacity.set(f"透明度 {cfg['opacity']:.0%}")
+        self.overlay_zoom_text.set(f"缩放 {cfg['zoom']:.2f}")
+
+    def overlay_changed(self):
+        self.schedule_save()
+        cfg = self.overlay.settings
+        state = cfg["enabled"], self.overlay.editing, cfg["opacity"], cfg["zoom"], cfg["exclude_capture"]
+        if state != getattr(self, "overlay_controls_state", None):
+            self.overlay_controls_state = state
+            self.sync_overlay_controls()
+
+    def set_overlay_enabled(self, enabled):
+        self.overlay.settings["enabled"] = enabled
+        if not enabled and self.overlay.editing:
+            self.overlay.set_editing(False, perf_counter())
+        self.overlay_changed()
+
+    def toggle_overlay_edit(self):
+        if not self.overlay.editing:
+            self.set_overlay_enabled(True)
+        self.overlay.set_editing(not self.overlay.editing, perf_counter())
+
+    def zoom_overlay(self, multiplier):
+        cfg = self.overlay.settings
+        cfg["zoom"] = min(5, max(.08, cfg["zoom"]*multiplier))
+        self.overlay_changed()
+
+    def change_overlay_opacity(self, delta):
+        cfg = self.overlay.settings
+        cfg["opacity"] = round(min(1, max(.3, cfg["opacity"]+delta)), 2)
+        if self.overlay.editing:
+            self.overlay.last_input = perf_counter()
+        self.overlay_changed()
+
+    def toggle_overlay_exclusion(self):
+        cfg = self.overlay.settings
+        cfg["exclude_capture"] = not cfg["exclude_capture"]
+        self.overlay_excluded.set(cfg["exclude_capture"])
+        self.overlay_changed()
+
+    def reset_overlay(self):
+        defaults = overlay_defaults()
+        self.overlay.settings.update({key: defaults[key] for key in ("x", "y", "w", "h")})
+        self.overlay.drag = None
+        self.overlay_changed()
+
+    def apply_overlay_key(self, _=None):
+        letter = parse_hotkey(self.overlay_letter.get())
+        if letter is None:
+            self.overlay_key_notice.set("请输入一个英文字母")
+            return
+        self.overlay_letter.set(letter)
+        self.overlay.settings["hotkey"] = letter
+        self.overlay_key_notice.set("")
+        self.hotkey.start(letter)
+        self.overlay_changed()
+
+    def toggle_topmost(self):
+        enabled = not self.store.data["main_topmost"]
+        self.root.wm_attributes("-topmost", enabled)
+        self.store.data["main_topmost"] = enabled
+        self.topmost_button.update_label("📌 置顶", enabled)
+        self.schedule_save()
+
+    def poll_overlay(self, now):
+        while True:
+            try:
+                event = self.hotkey.events.get_nowait()
+            except Empty:
+                break
+            if event == "conflict":
+                self.overlay_key_notice.set("快捷键被其他软件占用")
+            elif self.overlay.editing:
+                self.overlay.set_editing(False, now)
+            else:
+                self.set_overlay_enabled(not self.overlay.settings["enabled"])
+        self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
+                            self.visible_pins, self.overlay_revision)
+        notices = []
+        if self.overlay.overlap:
+            notices.append(WARNING)
+        if self.overlay.affinity_error and self.overlay.settings["exclude_capture"]:
+            notices.append("无法开启对截屏隐身")
+        if self.overlay.failed:
+            notices.append("无法创建悬浮窗")
+        key_notice = self.overlay_key_notice.get()
+        if key_notice == "快捷键被其他软件占用":
+            notices.append(key_notice)
+        notice = " · ".join(notices)
+        if notice != self.overlay_notice.get():
+            self.overlay_notice.set(notice)
+            if notice:
+                self.overlay_banner.pack(side="bottom", fill="x", before=self.body)
+            else:
+                self.overlay_banner.pack_forget()
+
     def lan_settings(self):
         value = self.store.data.get("lan")
         return value if isinstance(value, dict) else {}
@@ -1109,7 +1327,9 @@ class MapWindow:
     def poll(self):
         try:
             for event, payload in self.worker.drain():
-                if event == "assets_missing":
+                if event == "roi":
+                    self.overlay_snapshot = payload
+                elif event == "assets_missing":
                     self.show_assets(payload)
                     if self.maps:
                         # Local maps remain usable while the download is offered.
@@ -1122,6 +1342,7 @@ class MapWindow:
                 elif event == "assets_error":
                     self.asset_error(payload)
                 elif event == "assets_ready":
+                    self.overlay_revision += 1
                     self.assets_busy = False
                     self.assets_card.place_forget()
                     self.assets_offer.pack_forget()
@@ -1178,8 +1399,18 @@ class MapWindow:
                         "wait" if state.startswith(("跟踪中", "搜索中")) else "off")
                     self.chip.update_state(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
-                    self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
+                    # 手动指定区域却长时间找不到：多半是人在别的区域，提醒切回「自动」。
+                    if fix or state != "搜索中" or self.choice == "auto":
+                        self.searching_since = None
+                    elif getattr(self, "searching_since", None) is None:
+                        self.searching_since = perf_counter()
+                    if self.searching_since and perf_counter() - self.searching_since > 15:
+                        self.status.set(f"已手动选择「{REGIONS[self.choice]}」但一直找不到位置，"
+                                        "如果你在别的区域，请切回「自动」")
+                    else:
+                        self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
+            self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
             if self.current_tab == "nearby":
@@ -1295,17 +1526,21 @@ class MapWindow:
             else:
                 c.itemconfigure(item, state="hidden")
 
-    def draw_pins(self, screen, width, height, zoom):
-        c = self.canvas
-        index = self.pois.get(self.region)
-        extras = self.extra_points()
-        done = self.done
+    def visible_pins(self, region, center, zoom, width, height, selected=None):
+        index = self.pois.get(region)
+        extras = self.extra_points(region)
+        done = self.store.done(region)
         filters = self.store.data["filters"]
         if index:
-            points = index.visible(self.center, zoom, width, height, filters, done,
-                                   self.hide_done.get(), extras, self.selected)
+            points = index.visible(center, zoom, width, height, filters, done,
+                                   self.hide_done.get(), extras, selected)
         else:
-            points = [p for p in extras if enabled(p.category, filters) or p == self.selected]
+            points = [p for p in extras if enabled(p.category, filters) or p == selected]
+        return points, done
+
+    def draw_pins(self, screen, width, height, zoom):
+        c = self.canvas
+        points, done = self.visible_pins(self.region, self.center, zoom, width, height, self.selected)
         existing = {p.id: item for item, p in self.pin_items.items()}
         self.pin_items = {}
         for p in points:
