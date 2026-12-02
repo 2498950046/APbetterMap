@@ -162,6 +162,10 @@ class MapWindow:
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
         appearance = ttk.Frame(top)
+        Pill(appearance, lambda: self.toggle_quick_card("save"), "💾 存档",
+             compact=True).pack(side="left", padx=(0, 4))
+        Pill(appearance, lambda: self.toggle_quick_card("keys"), "⌨ 快捷键",
+             compact=True).pack(side="left", padx=(0, 4))
         self.lan_button = Pill(appearance, self.toggle_lan, "📱 手机", compact=True)
         self.lan_button.pack(side="left", padx=(0, 4))
         self.theme_button = Pill(appearance, self.toggle_theme, compact=True)
@@ -346,19 +350,6 @@ class MapWindow:
         self.nearby_label = ttk.Label(self.nearby_tab, style="Muted.TLabel")
         self.nearby_label.pack(anchor="w", pady=(0, 6))
         self.nearby_list = self.make_list(self.nearby_tab)
-        progress_row = ttk.Frame(self.marker_tab)
-        progress_row.pack(fill="x", pady=(0, 6))
-        Pill(progress_row, self.export_progress, "⇩ 导出进度", compact=True).pack(side="left")
-        Pill(progress_row, self.import_progress, "⇧ 导入进度", compact=True).pack(side="left", padx=4)
-        Pill(progress_row, lambda: self.search_migration(manual=True), "从旧版本导入",
-             compact=True).pack(side="left")
-        done_key_row = ttk.Frame(self.marker_tab)
-        done_key_row.pack(fill="x")
-        ttk.Label(done_key_row, text="标记完成快捷键").pack(side="left")
-        self.add_hotkey_button(done_key_row, "done_hotkey").pack(side="left", padx=6)
-        ttk.Label(self.marker_tab, textvariable=self.done_key_notice, style="Muted.TLabel").pack(anchor="w")
-        ttk.Label(self.marker_tab, text="游戏里按它标记 20 米内最近的点；点按钮后按新组合可修改",
-                  style="Muted.TLabel", wraplength=250).pack(anchor="w", pady=(0, 8))
         self.add_marker_button = Pill(self.marker_tab, lambda: self.edit_marker(*self.center),
                                       "＋ 在视图中心添加标记", kind="primary")
         self.add_marker_button.pack(fill="x", pady=(0, 8))
@@ -1531,6 +1522,61 @@ class MapWindow:
             label(card, variable=notice, muted=True).pack(anchor="w")
         Pill(card, self.close_overlay_card, "关闭", background=C.PANEL).pack(anchor="w", pady=(6, 0))
         self.sync_overlay_controls()
+
+    def toggle_quick_card(self, kind):
+        """顶栏「💾 存档」「⌨ 快捷键」：地图右上角的小卡片，再点一次收起。"""
+        cards = self.__dict__.setdefault("quick_cards", {})
+        current = getattr(self, "quick_card_open", None)
+        if current is not None:
+            cards[current].place_forget()
+            self.quick_card_open = None
+            self.cancel_hotkey_capture()
+            if current == kind:
+                return
+        if kind not in cards:
+            cards[kind] = self.build_quick_card(kind)
+        cards[kind].place(relx=1, x=-12, y=12, anchor="ne")
+        cards[kind].lift()
+        self.quick_card_open = kind
+
+    def build_quick_card(self, kind):
+        card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
+                        highlightbackground=C.BORDER, padx=14, pady=12)
+
+        def text(parent, value=None, variable=None, muted=False, bold=False):
+            return tk.Label(parent, text=value, textvariable=variable, bg=C.PANEL,
+                            fg=C.MUTED if muted else C.TEXT, justify="left", wraplength=320,
+                            font=("Microsoft YaHei UI", 11 if bold else 9 if muted else 10,
+                                  "bold" if bold else "normal"))
+
+        def done(action):
+            def run():
+                self.toggle_quick_card(kind)
+                action()
+            return run
+
+        if kind == "save":
+            text(card, "存档", bold=True).pack(anchor="w")
+            text(card, "导入只会新增记录，不会删掉现有进度", muted=True).pack(anchor="w", pady=(2, 8))
+            for label, action in (("⇩ 导出进度", self.export_progress),
+                                  ("⇧ 导入进度文件", self.import_progress),
+                                  ("从旧版本导入", lambda: self.search_migration(manual=True))):
+                Pill(card, done(action), label, background=C.PANEL).pack(fill="x", pady=2)
+        else:
+            text(card, "快捷键", bold=True).pack(anchor="w")
+            text(card, "点按钮后按下新组合（须含 Ctrl 或 Alt），Esc 取消", muted=True).pack(
+                anchor="w", pady=(2, 8))
+            for title, key, notice in (("悬浮窗开关", "hotkey", self.overlay_key_notice),
+                                       ("标记完成（20 米内最近的点）", "done_hotkey", self.done_key_notice)):
+                line = tk.Frame(card, bg=C.PANEL)
+                line.pack(fill="x", pady=2)
+                text(line, title).pack(side="left")
+                self.add_hotkey_button(line, key, background=C.PANEL).pack(side="right")
+                text(card, variable=notice, muted=True).pack(anchor="w")
+            text(card, "主窗口里选中点位后按空格也能标记完成", muted=True).pack(anchor="w", pady=(6, 0))
+        Pill(card, lambda: self.toggle_quick_card(kind), "关闭", compact=True,
+             background=C.PANEL).pack(anchor="e", pady=(8, 0))
+        return card
 
     def open_overlay_card(self):
         """只打开设置卡片（不再顺手切换开关）；卡片开着时悬浮窗作为预览一直显示。"""
