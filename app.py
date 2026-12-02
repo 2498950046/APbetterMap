@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
+from tempfile import TemporaryFile
 from threading import Event, Thread
 from time import perf_counter
 
@@ -19,6 +20,10 @@ from bsm.locator import Matcher, SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
+def map_error_message(error):
+    return f"地图文件读取失败：{error}。请完整解压到可写的普通文件夹后重试"
+
+
 class LiveWorker:
     def __init__(self, hz, region):
         self.events = SimpleQueue()
@@ -28,6 +33,7 @@ class LiveWorker:
         self.asset_thread = None
         self.asset_results = SimpleQueue()
         self.region = region
+        self.map_error = None
         self.period = 1 / min(15, max(1, hz))
 
     def drain(self):
@@ -100,14 +106,19 @@ class LiveWorker:
         order = sorted(REGIONS, key=lambda region: region != first)
         cache = ROOT / "maps" / "cache"
         maps, points = {}, {}
+        errors = []
         for i, region in enumerate(order, 1):
             name = REGIONS[region]
-            cold = not all(path.is_file() for path in cache_paths(cache, region, 2))
-            self.events.put(("loading", f"正在生成地图缓存 {i}/{len(order)}：{name}"
-                                        "（首次打开需要十几秒，以后会很快）" if cold
-                             else f"正在读取地图 {i}/{len(order)}：{name}"))
-            for available in build_maps(regions=[region]):
-                maps[available] = MapData(available)
+            try:
+                cold = not all(path.is_file() for path in cache_paths(cache, region, 2))
+                self.events.put(("loading", f"正在生成地图缓存 {i}/{len(order)}：{name}" if cold
+                                 else f"正在读取地图 {i}/{len(order)}：{name}"))
+                for available in build_maps(regions=[region]):
+                    maps[available] = MapData(available)
+            except (OSError, cv2.error) as error:
+                logging.exception("区域 %s 的地图载入失败", region)
+                errors.append(f"{name}：{error}")
+                continue
             if region not in maps:
                 continue
             self.events.put(("maps", dict(maps)))
@@ -117,15 +128,16 @@ class LiveWorker:
                 except (OSError, ValueError, KeyError):
                     logging.exception("区域 %s 的点位载入失败", region)
                 self.events.put(("pois", dict(points)))
-        self.events.put(("loading", None))
+        self.map_error = map_error_message(errors[0]) if errors else None
+        self.events.put(("loading", self.map_error))
+        if self.map_error:
+            self.status(self.map_error)
         return maps
 
     def refresh_assets(self):
-        try:
-            maps = self.load_maps()
-        except (OSError, cv2.error):
-            logging.exception("生成地图缓存失败")
-            self.events.put(("assets_error", "生成地图缓存失败，请检查磁盘空间"))
+        maps = self.load_maps()
+        if not maps and self.map_error:
+            self.events.put(("assets_error", self.map_error))
             return None
         self.events.put(("assets_ready", None))
         summary = missing_assets()
@@ -135,11 +147,13 @@ class LiveWorker:
 
     def run(self):
         try:
-            summary = missing_assets()
-            missing = any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]
             # Cache building already discovers usable regions independently,
             # including native maps and regions with partial tile coverage.
             maps = self.load_maps()
+            if self.stop.is_set() or (not maps and self.map_error):
+                return
+            summary = missing_assets()
+            missing = any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]
             if missing:
                 self.events.put(("assets_missing", summary))
             if not maps and missing:
@@ -325,7 +339,13 @@ def main():
         bring_existing_window_to_front()
         return
     configure_process()
-    setup_logging(console=sys.stderr is not None)
+    startup_error = None
+    try:
+        with TemporaryFile(dir=ROOT):
+            pass
+        setup_logging(console=sys.stderr is not None)
+    except OSError as error:
+        startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
     import tkinter as tk
     from bsm.ui import MapWindow
     settings = load()
@@ -348,10 +368,14 @@ def main():
         worker = LiveWorker(float(settings["hz"]),
                             None if settings["region"] == "auto" else settings["region"])
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
+        if startup_error:
+            worker.events.put(("loading", startup_error))
+            worker.status(startup_error)
+        else:
+            Thread(target=worker.run, daemon=True, name="地图定位").start()
         window = MapWindow(root, settings, worker, make_lan, hotkey)
         window.show(previous)
         hotkey.start(window.overlay.settings["hotkey"])
-        Thread(target=worker.run, daemon=True, name="地图定位").start()
         root.mainloop()
     except Exception:
         logging.exception("蓝原更好的地图启动失败")

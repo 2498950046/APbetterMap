@@ -870,11 +870,13 @@ class MapWindow:
         if card is None:
             card = self.loading_card = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
                                                 highlightbackground=C.BORDER, padx=18, pady=14)
-            tk.Label(card, text="正在准备地图…", bg=C.PANEL, fg=C.TEXT,
-                     font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+            self.loading_title = tk.Label(card, bg=C.PANEL, fg=C.TEXT,
+                                          font=("Microsoft YaHei UI", 13, "bold"))
+            self.loading_title.pack(anchor="w")
             self.loading_text = tk.Label(card, bg=C.PANEL, fg=C.MUTED, justify="left",
                                          font=("Microsoft YaHei UI", 10), wraplength=360)
             self.loading_text.pack(anchor="w", pady=(6, 0))
+        self.loading_title.configure(text="地图加载失败" if text.startswith("地图文件读取失败") else "正在准备地图…")
         self.loading_text.configure(text=text)
         # 地图已经有一张能显示了，就把卡片挪到角落，不挡地图
         if self.maps:
