@@ -1,4 +1,4 @@
-﻿"""地图底图、点位图标和标尺的共用渲染逻辑。"""
+"""地图底图、点位图标和标尺的共用渲染逻辑。"""
 from functools import lru_cache
 import math
 
@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .mapdata import SIZE
 from .poi import CATEGORIES, FALLBACK, ICONS
+from .theme import C
 
 BACKGROUND = "#161D28"
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
@@ -70,7 +71,7 @@ def scale_length(zoom):
 
 
 @lru_cache(maxsize=32)
-def scale_pill(region, zoom):
+def scale_pill(region, zoom, theme=None):  # theme 只用于区分缓存
     ratio = METERS_PER_PIXEL.get(region, 1)
     length = scale_length(zoom/ratio)
     line = round(length*zoom/ratio)
@@ -78,9 +79,9 @@ def scale_pill(region, zoom):
     font = ui_font(13)
     image = Image.new("RGBA", (max(line, math.ceil(font.getlength(label)))+20, 35))
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, image.width-1, 34), radius=11, fill=(17, 25, 37, 220))
-    draw.text((10, 4), label, font=font, fill="#EBEEF5")
-    draw.line(((10, 23), (10, 27), (10+line, 27), (10+line, 23)), fill="#EBEEF5", width=2)
+    draw.rounded_rectangle((0, 0, image.width-1, 34), radius=11, fill=C.SCALE_BG)
+    draw.text((10, 4), label, font=font, fill=C.SCALE_TEXT)
+    draw.line(((10, 23), (10, 27), (10+line, 27), (10+line, 23)), fill=C.SCALE_TEXT, width=2)
     return image
 
 

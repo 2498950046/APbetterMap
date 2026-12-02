@@ -4,25 +4,19 @@ import tkinter as tk
 from tkinter import font, ttk
 
 from .poi import CATEGORIES, FALLBACK
-from .theme import ACCENT, BORDER, FIELD, MUTED, PANEL, TEXT
+from .theme import C
 
-HOVER = "#243246"
-SELECTED = "#2F4560"
-SEGMENT_ON = "#3A3226"
-ACCENT_TEXT = "#F5D08A"
-ON = "#367F70"
-OFF = "#48566A"
 ROW_HEIGHT = 32
 FONT = ("Microsoft YaHei UI", 9)
 GROUPS = (
-    ("传送", "#80B9F1", "teleport-star teleport-simple", "飞空艇"),
-    ("收集", "#EBC57A", "chest astraxiom wumi viewpoint reading",
+    ("传送", None, "teleport-star teleport-simple", "飞空艇"),
+    ("收集", None, "chest astraxiom wumi viewpoint reading",
      "伐木场 采石场 采矿场 采集小屋 采集建筑 采集物"),
-    ("玩法", "#C1A7F8", "", ""),
-    ("生物", "#F0A0C8", "egg kibo", "投食点 奇波刷新位置"),
-    ("首领", "#F39B91", "boss", ""),
-    ("任务", "#D5BB9C", "sidequest task-point", ""),
-    ("我的", "#8DD6C8", "", "自定义标记"),
+    ("玩法", None, "", ""),
+    ("生物", None, "egg kibo", "投食点 奇波刷新位置"),
+    ("首领", None, "boss", ""),
+    ("任务", None, "sidequest task-point", ""),
+    ("我的", None, "", "自定义标记"),
 )
 
 
@@ -32,8 +26,17 @@ class Row:
     category: str = ""
     suffix: str = ""
     toggle: bool | None = None
-    color: str = TEXT
+    color: str | None = None  # None = 跟随主题文字色
     done: bool = False
+
+
+def row_color(row):
+    """行文字颜色：None 跟随主题文字色，"group:名称" 取当前主题的分组色。"""
+    if row.color is None:
+        return C.TEXT
+    if row.color.startswith("group:"):
+        return C.GROUPS[row.color[6:]]
+    return row.color
 
 
 def layer_groups(categories, totals, completed, is_enabled):
@@ -45,8 +48,8 @@ def layer_groups(categories, totals, completed, is_enabled):
         group = by_label.get(category, by_icon.get(icon, "玩法"))
         grouped[group].append(Row(category, category, f"{completed[category]}/{totals[category]}",
                                   is_enabled(category)))
-    return [(Row(name, toggle=all(row.toggle for row in grouped[name]), color=color), grouped[name])
-            for name, color, *_ in GROUPS if grouped[name]]
+    return [(Row(name, toggle=all(row.toggle for row in grouped[name]), color="group:" + name),
+             grouped[name]) for name, *_ in GROUPS if grouped[name]]
 
 
 def rounded(canvas, x1, y1, x2, y2, radius, **options):
@@ -60,8 +63,8 @@ def rounded_coords(x1, y1, x2, y2, r):
 
 
 class Pill(tk.Canvas):
-    def __init__(self, parent, command, text="", compact=False, kind="normal", background=PANEL):
-        super().__init__(parent, background=background, highlightthickness=0, height=30,
+    def __init__(self, parent, command, text="", compact=False, kind="normal", background=None):
+        super().__init__(parent, background=background or C.PANEL, highlightthickness=0, height=30,
                          cursor="hand2", takefocus=True)
         self.command = command
         self.kind = kind
@@ -92,15 +95,15 @@ class Pill(tk.Canvas):
             return
         self.delete("all")
         if self.on:
-            fill, color = ("#346E62" if self.hover else "#28574F"), TEXT
+            fill, color = (C.ON_HOVER if self.hover else C.ON_FILL), C.ON_TEXT
         elif self.kind == "primary":
-            fill, color = ("#F5D08A" if self.hover else ACCENT), "#1B1408"
+            fill, color = (C.PRIMARY_HOVER if self.hover else C.ACCENT), C.PRIMARY_TEXT
         elif self.kind == "danger":
-            fill, color = ("#5A2A2E" if self.hover else "#43242A"), "#F4B4AE"
+            fill, color = (C.DANGER_HOVER if self.hover else C.DANGER), C.DANGER_TEXT
         else:
-            fill, color = (HOVER if self.hover else FIELD), TEXT
+            fill, color = (C.HOVER if self.hover else C.FIELD), C.TEXT
         rounded(self, 1, 1, width-1, 29, 10, fill=fill,
-                outline=MUTED if self.focus_get() == self else (BORDER if self.kind == "normal" and not self.on else ""))
+                outline=C.MUTED if self.focus_get() == self else (C.BORDER if self.kind == "normal" and not self.on else ""))
         self.create_text(width/2, 15, text=self.label, fill=color, font=self.font)
 
 
@@ -113,7 +116,7 @@ class DarkList(ttk.Frame):
         self.selected = self.hover = None
         self.offset = 0
         self.on_click, self.image_for = on_click, image_for
-        self.canvas = tk.Canvas(self, bg=FIELD, highlightthickness=0, takefocus=True)
+        self.canvas = tk.Canvas(self, bg=C.FIELD, highlightthickness=0, takefocus=True)
         self.thumb_hover = False
         self.thumb_drag = None  # (按下时的 y, 按下时的 offset)
         c = self.canvas
@@ -235,15 +238,15 @@ class DarkList(ttk.Frame):
             row = self.rows[i]
             y = i*ROW_HEIGHT-self.offset
             if i in (self.hover, self.selected):
-                rounded(c, 3, y+1, width-3, y+31, 7, fill=SELECTED if i == self.selected else HOVER)
+                rounded(c, 3, y+1, width-3, y+31, 7, fill=C.SELECTED if i == self.selected else C.HOVER)
             left, right = 10, width-(15 if scrollable else 9)
             if row.toggle is not None:
-                rounded(c, right-26, y+9, right, y+23, 7, fill=ON if row.toggle else OFF)
+                rounded(c, right-26, y+9, right, y+23, 7, fill=C.ON if row.toggle else C.OFF)
                 knob = right-7 if row.toggle else right-19
-                c.create_oval(knob-4, y+12, knob+4, y+20, fill=TEXT, outline="")
+                c.create_oval(knob-4, y+12, knob+4, y+20, fill=C.KNOB, outline="")
                 right -= 34
             if row.suffix:
-                c.create_text(right, y+16, text=row.suffix, fill=MUTED, font=self.font, anchor="e")
+                c.create_text(right, y+16, text=row.suffix, fill=C.MUTED, font=self.font, anchor="e")
                 right -= self.font.measure(row.suffix)+8
             if row.category:
                 c.create_image(17, y+16, image=self.image_for(row.category, row.done))
@@ -253,21 +256,21 @@ class DarkList(ttk.Frame):
                 while label and self.font.measure(label+"…") > right-left:
                     label = label[:-1]
                 label += "…"
-            c.create_text(left, y+16, text=label, fill=row.color, font=self.font, anchor="w")
+            c.create_text(left, y+16, text=label, fill=row_color(row), font=self.font, anchor="w")
         bounds = self.thumb()
         if bounds:
             active = self.thumb_hover or self.thumb_drag is not None
             top, bottom = bounds
             w = 6 if active else 4
             x2 = width-3
-            rounded(c, x2-w, top+3, x2, bottom-3, w/2, fill="#6A7C94" if active else "#3B4859")
+            rounded(c, x2-w, top+3, x2, bottom-3, w/2, fill=C.THUMB_ACTIVE if active else C.THUMB)
 
 
 class Segmented(tk.Canvas):
     """深色分段选择器：区域切换、侧栏页签共用。"""
 
-    def __init__(self, parent, options, command, value=None, height=30, background=PANEL):
-        super().__init__(parent, background=background, highlightthickness=0, height=height,
+    def __init__(self, parent, options, command, value=None, height=30, background=None):
+        super().__init__(parent, background=background or C.PANEL, highlightthickness=0, height=height,
                          cursor="hand2")
         self.options = list(options)
         self.command = command
@@ -320,15 +323,15 @@ class Segmented(tk.Canvas):
         if width <= 1:
             return
         self.delete("all")
-        rounded(self, 0, 0, width, self.h, 11, fill=FIELD)
+        rounded(self, 0, 0, width, self.h, 11, fill=C.FIELD)
         for i, ((key, label), (a, b)) in enumerate(zip(self.options, self.slots())):
             active = key == self.value
             if active:
-                rounded(self, a, 3, b, self.h - 3, 9, fill=SEGMENT_ON)
+                rounded(self, a, 3, b, self.h - 3, 9, fill=C.SEGMENT_ON)
             elif i == self.hover:
-                rounded(self, a, 3, b, self.h - 3, 9, fill=HOVER)
+                rounded(self, a, 3, b, self.h - 3, 9, fill=C.HOVER)
             self.create_text((a + b) / 2, self.h / 2, text=label, font=self.bold if active else self.font,
-                             fill=ACCENT_TEXT if active else MUTED)
+                             fill=C.ACCENT_TEXT if active else C.MUTED)
 
 
 class StatusChip(tk.Canvas):
@@ -337,7 +340,7 @@ class StatusChip(tk.Canvas):
     COLORS = {"ok": "#65D5A1", "wait": "#EBC57A", "off": "#7B8799"}
 
     def __init__(self, parent):
-        super().__init__(parent, background=PANEL, highlightthickness=0, height=30, width=120)
+        super().__init__(parent, background=C.PANEL, highlightthickness=0, height=30, width=120)
         self.font = font.Font(self, font=FONT)
         self.text, self.level = "等待地图", "off"
         self.bind("<Configure>", lambda _: self.paint())
@@ -354,27 +357,27 @@ class StatusChip(tk.Canvas):
             return
         self.delete("all")
         color = self.COLORS[self.level]
-        rounded(self, 1, 1, width - 1, 29, 11, fill=FIELD, outline=BORDER)
+        rounded(self, 1, 1, width - 1, 29, 11, fill=C.FIELD, outline=C.BORDER)
         if self.level == "ok":
-            self.create_oval(10, 9, 22, 21, fill="", outline="#2C5E4C", width=3)
+            self.create_oval(10, 9, 22, 21, fill="", outline=C.OK_RING, width=3)
         self.create_oval(12, 11, 20, 19, fill=color, outline="")
-        self.create_text(28, 15, text=self.text, fill=TEXT, font=self.font, anchor="w")
+        self.create_text(28, 15, text=self.text, fill=C.TEXT, font=self.font, anchor="w")
 
 
 class SearchField(tk.Frame):
     """深色输入框，带占位提示文字。"""
 
     def __init__(self, parent, variable, placeholder):
-        super().__init__(parent, background=FIELD, highlightthickness=1,
-                         highlightbackground=BORDER, highlightcolor=ACCENT)
+        super().__init__(parent, background=C.FIELD, highlightthickness=1,
+                         highlightbackground=C.BORDER, highlightcolor=C.ACCENT)
         self.variable, self.placeholder = variable, placeholder
-        self.icon = tk.Label(self, text="⌕", bg=FIELD, fg=MUTED, font=(FONT[0], 12))
+        self.icon = tk.Label(self, text="⌕", bg=C.FIELD, fg=C.MUTED, font=(FONT[0], 12))
         self.icon.pack(side="left", padx=(8, 0))
-        self.entry = tk.Entry(self, textvariable=variable, bg=FIELD, fg=TEXT, relief="flat",
-                              insertbackground=TEXT, font=(FONT[0], 10), borderwidth=0,
-                              selectbackground=SELECTED, selectforeground=TEXT)
+        self.entry = tk.Entry(self, textvariable=variable, bg=C.FIELD, fg=C.TEXT, relief="flat",
+                              insertbackground=C.TEXT, font=(FONT[0], 10), borderwidth=0,
+                              selectbackground=C.SELECTED, selectforeground=C.TEXT)
         self.entry.pack(side="left", fill="x", expand=True, padx=(4, 8), pady=6)
-        self.hint = tk.Label(self, text=placeholder, bg=FIELD, fg="#6E7B8F", font=(FONT[0], 10))
+        self.hint = tk.Label(self, text=placeholder, bg=C.FIELD, fg=C.HINT, font=(FONT[0], 10))
         self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
         variable.trace_add("write", lambda *_: self.update_hint())
         self.entry.bind("<FocusIn>", lambda _: self.update_hint(), add=True)

@@ -13,10 +13,10 @@ from .capture import (ancestor, foreground, is_window, mouse_down, set_foregroun
 from .config import save
 from .mapdata import REGIONS, SIZE
 from .poi import Point, enabled
-from .render import (BACKGROUND, METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
+from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
 from .store import UserStore
-from .theme import ACCENT, BORDER, FIELD, MUTED, PANEL, TEXT, apply_theme, dark_title, set_noactivate
+from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
                       rounded_coords)
 
@@ -52,6 +52,7 @@ class MapWindow:
         self.dirty_layers = True
         self.assets_busy = False
 
+        set_palette(self.store.data.get("theme", "dark"))
         apply_theme(root)
         root.title("蓝原更好的地图 · APbetterMap")
         try:
@@ -73,10 +74,14 @@ class MapWindow:
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
         actions.grid(row=0, column=3, sticky="w")
+        self.theme_button = Pill(top, self.toggle_theme, compact=True)
+        self.theme_button.grid(row=0, column=5, sticky="e", padx=(0, 8))
+        self.update_theme_button()
         self.chip = StatusChip(top)
-        self.chip.grid(row=0, column=5, sticky="e")
+        self.chip.grid(row=0, column=6, sticky="e")
         top.columnconfigure(4, weight=1)
-        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, self.chip)
+        fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, self.theme_button,
+                 self.chip)
 
         def arrange_toolbar(event):
             width = sum(w.winfo_reqwidth() for w in fixed) + 40
@@ -84,44 +89,44 @@ class MapWindow:
             actions.grid_configure(row=1 if narrow else 0, column=0 if narrow else 3,
                                    columnspan=3 if narrow else 1, pady=(5, 0) if narrow else 0)
         top.bind("<Configure>", arrange_toolbar)
-        tk.Frame(root, height=1, bg=BORDER).pack(fill="x")
+        tk.Frame(root, height=1, bg=C.BORDER).pack(fill="x")
 
         self.status = tk.StringVar(value="正在检查地图缓存")
-        status_bar = tk.Frame(root, bg="#151C28")
+        status_bar = tk.Frame(root, bg=C.STATUS)
         status_bar.pack(side="bottom", fill="x")
-        tk.Frame(status_bar, height=1, bg=BORDER).pack(fill="x")
+        tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
         ttk.Label(status_bar, textvariable=self.status, padding=(10, 4), style="Status.TLabel").pack(
             side="left")
         ttk.Label(status_bar, text="点位来自游戏配置，可能有未开放的", padding=(10, 4),
                   style="Status.TLabel").pack(side="right")
         self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
-                                 background="#151C28")
+                                 background=C.STATUS)
 
         body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
         self.sidebar = ttk.Frame(body, width=290, padding=(8, 8, 8, 6))
         self.sidebar.pack_propagate(False)
         self.build_sidebar()
-        self.canvas = tk.Canvas(body, background=BACKGROUND, highlightthickness=0)
+        self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
         self.build_assets_card()
-        self.sidebar_edge = tk.Frame(body, width=1, bg=BORDER)
+        self.sidebar_edge = tk.Frame(body, width=1, bg=C.BORDER)
         self.layout_sidebar()
         self.refresh_extras()
 
         c = self.canvas
         self.map_item = c.create_image(0, 0, anchor="nw")
         self.trail_items = []
-        self.ring = c.create_oval(0, 0, 0, 0, outline=ACCENT, width=2, state="hidden")
+        self.ring = c.create_oval(0, 0, 0, 0, outline=C.ACCENT, width=2, state="hidden")
         self.player = c.create_image(0, 0, state="hidden")
         self.player_photos = {}
         self.scale_item = c.create_image(10, 0, anchor="sw", tags=("scale",))
         self.scale_key = None
-        self.tooltip_box = rounded(c, 0, 0, 20, 20, 8, fill=FIELD, outline=BORDER, state="hidden")
-        self.tooltip = c.create_text(0, 0, fill=TEXT, anchor="nw", state="hidden",
+        self.tooltip_box = rounded(c, 0, 0, 20, 20, 8, fill=C.FIELD, outline=C.BORDER, state="hidden")
+        self.tooltip = c.create_text(0, 0, fill=C.TEXT, anchor="nw", state="hidden",
                                      font=("Microsoft YaHei UI", 10))
-        self.menu = tk.Menu(c, tearoff=False, bg=FIELD, fg=TEXT, activebackground="#2F4560",
-                            activeforeground=TEXT, relief="flat", borderwidth=1)
+        self.menu = tk.Menu(c, tearoff=False, bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED,
+                            activeforeground=C.TEXT, relief="flat", borderwidth=1)
         self.menu.add_command(label="在此添加标记", command=self.add_here)
         c.bind("<Configure>", self.resize_canvas)
         c.bind("<MouseWheel>", self.wheel)
@@ -184,27 +189,27 @@ class MapWindow:
         ttk.Label(self.marker_tab, text="提示：在地图空白处右键也能添加", style="Muted.TLabel",
                   padding=(2, 6, 0, 0)).pack(anchor="w", side="bottom")
 
-        card = tk.Frame(self.sidebar, bg=FIELD, highlightthickness=1, highlightbackground=BORDER)
+        card = tk.Frame(self.sidebar, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         card.pack(fill="x", pady=(8, 0))
-        head = tk.Frame(card, bg=FIELD)
+        head = tk.Frame(card, bg=C.FIELD)
         head.pack(fill="x", padx=10, pady=(9, 4))
-        self.detail_icon = tk.Label(head, bg=FIELD)
-        self.detail_title = tk.Label(head, text="未选中点位", bg=FIELD, fg=TEXT, anchor="w", justify="left",
+        self.detail_icon = tk.Label(head, bg=C.FIELD)
+        self.detail_title = tk.Label(head, text="未选中点位", bg=C.FIELD, fg=C.TEXT, anchor="w", justify="left",
                                      font=("Microsoft YaHei UI", 10, "bold"), wraplength=210)
         self.detail_title.pack(side="left", fill="x", expand=True)
         self.detail = tk.StringVar(value="点击地图上的点位查看详情；双击或右键可直接标记完成")
-        self.detail_text = tk.Label(card, textvariable=self.detail, bg=FIELD, fg=MUTED, anchor="w",
+        self.detail_text = tk.Label(card, textvariable=self.detail, bg=C.FIELD, fg=C.MUTED, anchor="w",
                                     justify="left", font=("Microsoft YaHei UI", 9), wraplength=250)
         self.detail_text.pack(fill="x", padx=10, pady=(0, 6))
-        self.detail_actions = tk.Frame(card, bg=FIELD)
+        self.detail_actions = tk.Frame(card, bg=C.FIELD)
         self.detail_actions.pack(fill="x", padx=8, pady=(0, 8))
         self.done_button = Pill(self.detail_actions, self.toggle_selected, "标记完成", kind="primary",
-                                background=FIELD)
+                                background=C.FIELD)
         self.center_button = Pill(self.detail_actions, lambda: self.jump(self.selected), "居中",
-                                  background=FIELD)
-        self.rename_button = Pill(self.detail_actions, self.rename_marker, "重命名", background=FIELD)
+                                  background=C.FIELD)
+        self.rename_button = Pill(self.detail_actions, self.rename_marker, "重命名", background=C.FIELD)
         self.delete_button = Pill(self.detail_actions, self.delete_marker, "删除", kind="danger",
-                                  background=FIELD)
+                                  background=C.FIELD)
         self.show_tab("layers")
 
     def show_tab(self, key):
@@ -466,13 +471,13 @@ class MapWindow:
             before_map = hwnd and hwnd != child
             if before_map:
                 previous_style = set_noactivate(hwnd, True)
-                dark_title(hwnd)
+                dark_title(hwnd, C.name == "dark")
             self.root.deiconify()
             self.root.update_idletasks()
             hwnd = ancestor(child, 2)
             if not before_map:
                 previous_style = set_noactivate(hwnd, True)
-                dark_title(hwnd)
+                dark_title(hwnd, C.name == "dark")
             show_window(hwnd, 4)  # SW_SHOWNOACTIVATE
         self.root.after(1000, lambda: set_noactivate(hwnd, previous_style))
         # 兜底：启动后 3 秒内如果系统仍把前台给了本窗口（用户没点它），把前台还给原窗口（通常是游戏）。
@@ -523,6 +528,26 @@ class MapWindow:
             self.preview_zoom = None
             self.center = (SIZE/2, SIZE/2)
         self.update_follow()
+        self.request_draw()
+
+    def update_theme_button(self):
+        self.theme_button.update_label("☀ 浅色" if C.name == "dark" else "☾ 深色")
+
+    def toggle_theme(self):
+        """深色 / 浅色切换：调色板换掉后，把已有控件原地改色，不重建界面。"""
+        mapping = set_palette("light" if C.name == "dark" else "dark")
+        apply_theme(self.root)
+        recolor(self.root, mapping)
+        self.menu.configure(bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED, activeforeground=C.TEXT)
+        try:
+            dark_title(ancestor(self.root.winfo_id(), 2), C.name == "dark")
+        except Exception:  # noqa: BLE001 — 标题栏改色失败不影响使用
+            logging.exception("标题栏改色失败")
+        self.update_theme_button()
+        self.store.data["theme"] = C.name
+        self.schedule_save()
+        self.scale_key = None
+        self.marker_view = None  # 让比例尺等覆盖层按新主题重画
         self.request_draw()
 
     def toggle_follow(self):
@@ -649,17 +674,17 @@ class MapWindow:
         self.canvas.itemconfigure(self.tooltip_box, state="hidden")
 
     def build_assets_card(self):
-        card = self.assets_card = tk.Frame(self.canvas, bg=PANEL, highlightbackground=BORDER,
+        card = self.assets_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
                                            highlightthickness=1, padx=14, pady=10)
-        self.assets_title = tk.Label(card, bg=PANEL, fg=TEXT, font=("Microsoft YaHei UI", 13, "bold"))
+        self.assets_title = tk.Label(card, bg=C.PANEL, fg=C.TEXT, font=("Microsoft YaHei UI", 13, "bold"))
         self.assets_title.pack(anchor="w")
-        self.assets_copy = tk.Label(card, bg=PANEL, fg=MUTED, justify="left", anchor="w",
+        self.assets_copy = tk.Label(card, bg=C.PANEL, fg=C.MUTED, justify="left", anchor="w",
                                     font=("Microsoft YaHei UI", 9))
         self.assets_copy.pack(fill="x", pady=(4, 8))
         self.assets_bar = ttk.Progressbar(card, mode="determinate")
-        self.assets_note = tk.Label(card, bg=PANEL, fg=TEXT, anchor="w",
+        self.assets_note = tk.Label(card, bg=C.PANEL, fg=C.TEXT, anchor="w",
                                     font=("Microsoft YaHei UI", 9))
-        self.assets_actions = tk.Frame(card, bg=PANEL)
+        self.assets_actions = tk.Frame(card, bg=C.PANEL)
         self.assets_actions.pack(fill="x")
         self.assets_download = Pill(self.assets_actions, self.start_assets, "下载素材", kind="primary")
         self.assets_download.pack(side="left")
@@ -850,7 +875,7 @@ class MapWindow:
             self.draw_pins(screen, width, height, zoom)
             self.marker_view = view
             self.dirty_layers = False
-            scale_key = self.region, zoom
+            scale_key = self.region, zoom, C.name
             if self.scale_key != scale_key:
                 self.scale_photo = ImageTk.PhotoImage(scale_pill(*scale_key), master=self.root)
                 c.itemconfigure(self.scale_item, image=self.scale_photo)

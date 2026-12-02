@@ -1,4 +1,4 @@
-﻿"""生成无窗口的地图预览。"""
+"""生成无窗口的地图预览。"""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bsm.mapdata import MapData, REGIONS
 from bsm.poi import POIIndex, enabled
 from bsm.render import BACKGROUND, pin, scale_pill, screen_point, ui_font, viewport_image
-from bsm.theme import FIELD, MUTED, PANEL, TEXT
-from bsm.widgets import HOVER, OFF, ON, ROW_HEIGHT, SELECTED, Row, layer_groups
+from bsm.theme import C
+from bsm.widgets import ROW_HEIGHT, Row, layer_groups, row_color
 
 TABS = ("图层", "搜索", "附近", "标记")
 
@@ -37,30 +37,30 @@ def render(region, center, zoom, width, height, index=None):
 def mock_window(region, center, zoom, width, height, tab):
     index = POIIndex.load(region)
     sidebar, top, bottom = 282, 64, 28
-    output = Image.new("RGB", (width+sidebar, height+top+bottom), PANEL)
+    output = Image.new("RGB", (width+sidebar, height+top+bottom), C.PANEL)
     output.paste(render(region, center, zoom, width, height, index), (sidebar, top))
     draw = ImageDraw.Draw(output)
     font = ui_font(13)
 
-    def label(x, y, value, color=TEXT):
+    def label(x, y, value, color=C.TEXT):
         draw.text((x, y), value, font=font, fill=color, anchor="lm")
 
-    def button(x, y, value, fill=FIELD):
+    def button(x, y, value, fill=C.FIELD):
         size = round(font.getlength(value))+20
         draw.rounded_rectangle((x, y, x+size, y+27), radius=9, fill=fill)
         label(x+10, y+14, value)
         return x+size+5
 
-    draw.rectangle((0, 0, output.width, 24), fill=FIELD)
+    draw.rectangle((0, 0, output.width, 24), fill=C.FIELD)
     label(10, 12, "蓝原更好的地图 · APbetterMap")
     x = 8
     for text in ("收起侧栏", "自动", "跟随：开", "回到当前位置", "−", "+"):
-        x = button(x, 30, text, "#28574F" if text == "跟随：开" else FIELD)
+        x = button(x, 30, text, "#28574F" if text == "跟随：开" else C.FIELD)
     draw.ellipse((x+4, 39, x+13, 48), fill="#65D5A1")
-    label(x+20, 44, "定位状态", MUTED)
+    label(x+20, 44, "定位状态", C.MUTED)
     x = 8
     for name in TABS:
-        x = button(x, top+3, name, SELECTED if name == tab else FIELD)
+        x = button(x, top+3, name, C.SELECTED if name == tab else C.FIELD)
 
     totals = Counter(p.category for p in index.points)
     nearby = index.nearby(*center, {}, set())
@@ -82,20 +82,20 @@ def mock_window(region, center, zoom, width, height, tab):
         y += 32
 
     card = top+height-115
-    draw.rectangle((8, y, sidebar-8, card-7), fill=FIELD)
+    draw.rectangle((8, y, sidebar-8, card-7), fill=C.FIELD)
     for i, row in enumerate(rows[tab][:max(0, (card-7-y)//ROW_HEIGHT)]):
         if i in (1, 2):
             draw.rounded_rectangle((11, y+1, sidebar-11, y+31), 7,
-                                   fill=SELECTED if i == 1 else HOVER)
+                                   fill=C.SELECTED if i == 1 else C.HOVER)
         right, left = sidebar-18, 18
         if row.toggle is not None:
-            draw.rounded_rectangle((right-26, y+9, right, y+23), 7, fill=ON if row.toggle else OFF)
+            draw.rounded_rectangle((right-26, y+9, right, y+23), 7, fill=C.ON if row.toggle else C.OFF)
             knob = right-7 if row.toggle else right-19
-            draw.ellipse((knob-4, y+12, knob+4, y+20), fill=TEXT)
+            draw.ellipse((knob-4, y+12, knob+4, y+20), fill=C.TEXT)
             right -= 34
         if row.suffix:
             right -= round(font.getlength(row.suffix))
-            label(right, y+16, row.suffix, MUTED)
+            label(right, y+16, row.suffix, C.MUTED)
             right -= 8
         if row.category:
             icon = pin(row.category)
@@ -106,18 +106,18 @@ def mock_window(region, center, zoom, width, height, tab):
             while name and font.getlength(name+"…") > right-left:
                 name = name[:-1]
             name += "…"
-        label(left, y+16, name, row.color)
+        label(left, y+16, name, row_color(row))
         y += ROW_HEIGHT
 
-    draw.rectangle((8, card, sidebar-8, card+61), fill=FIELD)
+    draw.rectangle((8, card, sidebar-8, card+61), fill=C.FIELD)
     icon = pin(point.category)
     output.paste(icon, (15, card+8), icon)
     for i, text in enumerate((point.name, point.category, f"坐标 {point.x:.0f}, {point.y:.0f}")):
         label(42, card+12+i*18, text)
     x = button(8, card+65, "标记完成")
     button(x, card+65, "在地图上居中")
-    label(10, top+height-10, "点位来自游戏配置，可能有未开放的", MUTED)
-    label(10, top+height+14, f"{REGIONS[region]}  ·  已定位", MUTED)
+    label(10, top+height-10, "点位来自游戏配置，可能有未开放的", C.MUTED)
+    label(10, top+height+14, f"{REGIONS[region]}  ·  已定位", C.MUTED)
     return output
 
 
