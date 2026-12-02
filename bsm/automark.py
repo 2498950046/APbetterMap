@@ -15,6 +15,8 @@ TOAST_INTERVAL = .4
 TOAST_GAP = 4.0
 PUZZLE_EXP_BEFORE = 3.0
 PUZZLE_EXP_AFTER = 4.0
+# 宝箱战利品会在经验弹窗后陆续弹出十几秒，期间的奖励提示不算解谜。
+CHEST_LOOT_TAIL = 15.0
 
 PUZZLE = frozenset("奇波解谜 解谜(雷) 解谜(风) 解谜(水)".split())
 CHEST = PUZZLE | {"宝箱", "乌咪"}
@@ -171,7 +173,7 @@ class AutoMarkMonitor:
         if hint == "puzzle_loot":
             if self._named_toast_near(now):
                 return None
-            if self.last_seen is None or now > self.last_seen + PUZZLE_EXP_BEFORE:
+            if self.last_seen is None or now > self.last_seen + CHEST_LOOT_TAIL:
                 self.pending_puzzle = now, anchor
             return None
         if (self.started is not None and now <= self.started + HINT_AFTER

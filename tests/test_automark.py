@@ -95,9 +95,16 @@ class AutoMarkTests(unittest.TestCase):
                 monitor.observe_toast(14, "puzzle_loot", "later")
                 self.assertIsNone(monitor.finish_puzzle(18))
 
+        # 宝箱战利品在经验弹窗后 15 秒内陆续出现，不算解谜。
         monitor = AutoMarkMonitor()
-        monitor.observe(6.99, True, 6.99)
-        monitor.observe(7, False, 7)
+        monitor.observe(0, True, 0)
+        monitor.observe(0.2, False, 0.2)
+        self.assertIsNone(monitor.observe_toast(9, "puzzle_loot", "chest loot"))
+        self.assertIsNone(monitor.finish_puzzle(20))
+
+        monitor = AutoMarkMonitor()
+        monitor.observe(-5.01, True, -5.01)
+        monitor.observe(-5, False, -5)
         monitor.observe_toast(10, "puzzle_loot", "anchor")
         monitor.observe_toast(11, "puzzle_loot", "later")
         self.assertIsNone(monitor.finish_puzzle(13.99))
