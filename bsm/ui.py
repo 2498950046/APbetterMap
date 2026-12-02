@@ -17,12 +17,12 @@ from .capture import (ancestor, foreground, is_window, mouse_down, set_foregroun
 from .config import save
 from .explore import SAVE_DELAY, playable_mask, scan_radius, tint_image
 from .hotkey import parse_hotkey
-from .mapdata import REGIONS, SIZE
+from .mapdata import clear_tiles, REGIONS, SIZE
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
-from .store import DRAW_COLORS, UserStore, overlay_defaults
+from .store import DRAW_COLORS, MAX_STROKES, ROUTE_LIMIT_NOTICE, UserStore, overlay_defaults
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
@@ -75,6 +75,7 @@ class MapWindow:
         self.overlay_revision = 0
         self.draw_mode = None          # None / "pen" / "eraser"：画线模式
         self.pen_color = DRAW_COLORS[0]
+        self.route_limit_until = 0
         self.stroke = None             # 正在画的一笔（地图坐标）
         self.stroke_items = []         # 正在画的一笔在画布上的临时线
         self.drawing_items = {}        # 线 id -> (阴影线, 彩色线)
@@ -571,7 +572,10 @@ class MapWindow:
             self.publish_explore(region)
         self.refresh_explore_info()
         self.select_point(None)
-        self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
+        if self.store.import_routes_full:
+            self.show_route_limit()
+        else:
+            self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
 
     def schedule_save(self):
         if self.save_pending is None:
@@ -876,10 +880,16 @@ class MapWindow:
             self.loading_text = tk.Label(card, bg=C.PANEL, fg=C.MUTED, justify="left",
                                          font=("Microsoft YaHei UI", 10), wraplength=360)
             self.loading_text.pack(anchor="w", pady=(6, 0))
-        self.loading_title.configure(text="地图加载失败" if text.startswith("地图文件读取失败") else "正在准备地图…")
+            self.loading_retry = Pill(card, self.worker.map_retry.set, "重试", background=C.PANEL)
+        failed = text.startswith("地图文件读取失败")
+        self.loading_title.configure(text="地图加载失败" if failed else "正在准备地图…")
+        if failed:
+            self.loading_retry.pack(anchor="w", pady=(6, 0))
+        else:
+            self.loading_retry.pack_forget()
         self.loading_text.configure(text=text)
         # 地图已经有一张能显示了，就把卡片挪到角落，不挡地图
-        if self.maps:
+        if self.maps or self.assets_card.winfo_manager():
             card.place(relx=1, rely=1, x=-12, y=-12, anchor="se")
         else:
             card.place(relx=.5, rely=.5, anchor="center")
@@ -1031,6 +1041,9 @@ class MapWindow:
     def press(self, event):
         self.canvas.focus_set()
         if self.draw_mode == "pen":
+            if len(self.drawings()) >= MAX_STROKES:
+                self.show_route_limit()
+                return
             self.stroke = [list(self.map_coords(event))]
             return
         if self.draw_mode == "eraser":
@@ -1311,10 +1324,13 @@ class MapWindow:
         if letter is None:
             self.overlay_key_notice.set("请输入一个英文字母")
             return
+        if not self.hotkey.start(letter):
+            self.overlay_letter.set(self.overlay.settings["hotkey"])
+            self.overlay_key_notice.set("快捷键被占用")
+            return
         self.overlay_letter.set(letter)
         self.overlay.settings["hotkey"] = letter
         self.overlay_key_notice.set("")
-        self.hotkey.start(letter)
         self.overlay_changed()
 
     def toggle_topmost(self):
@@ -1327,12 +1343,10 @@ class MapWindow:
     def poll_overlay(self, now):
         while True:
             try:
-                event = self.hotkey.events.get_nowait()
+                self.hotkey.events.get_nowait()
             except Empty:
                 break
-            if event == "conflict":
-                self.overlay_key_notice.set("快捷键被其他软件占用")
-            elif self.overlay.editing:
+            if self.overlay.editing:
                 self.overlay.set_editing(False, now)
             else:
                 self.set_overlay_enabled(not self.overlay.settings["enabled"])
@@ -1346,7 +1360,7 @@ class MapWindow:
         if self.overlay.failed:
             notices.append("无法创建悬浮窗")
         key_notice = self.overlay_key_notice.get()
-        if key_notice == "快捷键被其他软件占用":
+        if key_notice == "快捷键被占用":
             notices.append(key_notice)
         notice = " · ".join(notices)
         if notice != self.overlay_notice.get():
@@ -1521,6 +1535,10 @@ class MapWindow:
     def place_assets_card(self):
         width = self.canvas.winfo_width()
         self.assets_card.place(relx=.5, rely=.5, anchor="center", width=min(400, max(230, width-16)))
+        self.assets_card.lift()
+        loading = getattr(self, "loading_card", None)
+        if loading and loading.winfo_manager():
+            loading.place_configure(relx=1, rely=1, x=-12, y=-12, anchor="se")
 
     def show_assets(self, summary):
         tiles = any(tile["missing"] for tile in summary["tiles"].values())
@@ -1595,6 +1613,7 @@ class MapWindow:
                 elif event == "assets_error":
                     self.asset_error(payload)
                 elif event == "assets_ready":
+                    clear_tiles()
                     self.overlay_revision += 1
                     self.assets_busy = False
                     self.assets_card.place_forget()
@@ -1605,12 +1624,16 @@ class MapWindow:
                     self.assets_download.pack(side="left", before=self.assets_readme)
                     pin.cache_clear()
                     if self.lan:
+                        self.lan.refresh_tiles()
                         self.lan.refresh_icons()
                     self.pin_images.clear()
                     self.dirty_layers = True
                     self.request_draw()
                 elif event == "maps":
+                    clear_tiles()
                     self.maps = payload
+                    if self.lan:
+                        self.lan.refresh_tiles()
                     self.marker_view = None
                     self.map_cache = None
                     if self.choice == "auto" and self.region not in self.maps and self.maps:
@@ -1662,7 +1685,10 @@ class MapWindow:
                         self.searching_since = None
                     elif getattr(self, "searching_since", None) is None:
                         self.searching_since = perf_counter()
-                    if self.searching_since and perf_counter() - self.searching_since > 15:
+                    now = perf_counter()
+                    if now < self.route_limit_until:
+                        continue
+                    if self.searching_since and now - self.searching_since > 15:
                         self.status.set(f"已手动选择「{REGIONS[self.choice]}」但一直找不到位置，"
                                         "如果你在别的区域，请切回「自动」")
                     else:
@@ -1873,10 +1899,17 @@ class MapWindow:
             self.canvas.delete(item)
         self.stroke_items = []
 
+    def show_route_limit(self):
+        self.route_limit_until = perf_counter() + 3
+        self.status.set(ROUTE_LIMIT_NOTICE)
+
     def finish_stroke(self):
-        stroke = new_stroke(self.stroke, self.pen_color, self.view_zoom())
-        self.stroke = None
+        points, self.stroke = self.stroke, None
         self.clear_stroke_preview()
+        if len(self.drawings()) >= MAX_STROKES:
+            self.show_route_limit()
+            return
+        stroke = new_stroke(points, self.pen_color, self.view_zoom())
         if stroke:
             self.drawings().append(stroke)
             self.drawing_undo.append(("add", self.region, stroke))
