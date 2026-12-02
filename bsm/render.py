@@ -12,7 +12,7 @@ from .theme import C
 BACKGROUND = "#161D28"
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
-METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE}
+METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
 
 
 def viewport_image(data, center, zoom, width, height):

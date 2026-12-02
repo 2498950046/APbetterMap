@@ -41,7 +41,7 @@ class AssetTests(unittest.TestCase):
                          {"present": 1, "expected": 1024, "marked": 1, "missing": 1022})
         self.assertEqual(summary["tiles"]["fls"]["missing"], 1024)
         self.assertEqual(summary["poi"]["present"], 2)
-        self.assertEqual(summary["poi"]["expected"], 22)
+        self.assertEqual(summary["poi"]["expected"], 24)
         self.assertIn("tc-101000.js", summary["poi"]["missing"])
         self.assertNotIn("icons/boss.svg", summary["poi"]["missing"])
 
@@ -81,10 +81,10 @@ class AssetTests(unittest.TestCase):
 
         with patch.object(assets, "urlopen", side_effect=lambda *a, **k: BytesIO(b"download")), patch.object(
                 Path, "replace", inspect_replace):
-            self.assertEqual(self.download(regions=()), 22)
-        self.assertEqual(len(replacements), 22)
+            self.assertEqual(self.download(regions=()), 24)
+        self.assertEqual(len(replacements), 24)
         self.assertFalse(list(self.root.rglob("*.part")))
-        self.assertEqual([entry[:2] for entry in self.progress], [(i, 22) for i in range(23)])
+        self.assertEqual([entry[:2] for entry in self.progress], [(i, 24) for i in range(25)])
 
     def test_cancel_during_request(self):
         def cancel(*args, **kwargs):
@@ -94,7 +94,7 @@ class AssetTests(unittest.TestCase):
         with patch.object(assets, "urlopen", side_effect=cancel) as network:
             self.assertEqual(self.download(regions=()), 0)
             network.assert_called_once()
-        self.assertEqual([entry[:2] for entry in self.progress], [(0, 22)])
+        self.assertEqual([entry[:2] for entry in self.progress], [(0, 24)])
         self.assertFalse(list(self.root.rglob("*")))
 
     def test_retries_network_error(self):

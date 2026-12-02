@@ -8,7 +8,7 @@ from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from .mapdata import REGIONS, ROOT
+from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
 from .poi import FILES
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
@@ -30,6 +30,8 @@ def _tiles(root, region):
 
 
 def _pois(root):
+    for name, *_ in NATIVE.values():
+        yield root / "native" / name, f"{POI_BASE}/native/{name}"
     for name in FILES.values():
         yield root / "poi" / name, f"{POI_BASE}/data/cn-3217420/{name}"
     for name in (*(f"{icon}.png" for icon in ICONS), "boss.svg"):
@@ -42,14 +44,15 @@ def _marker(path):
 
 def missing_assets(root=ROOT / "maps"):
     tiles = {}
-    for region in REGIONS:
+    for region in TILE_REGIONS:
         paths = [path for path, _ in _tiles(root, region)]
         present = sum(path.is_file() for path in paths)
         marked = sum(not path.is_file() and _marker(path).is_file() for path in paths)
         tiles[region] = {"present": present, "expected": len(paths), "marked": marked,
                          "missing": len(paths) - present - marked}
     paths = [path for path, _ in _pois(root)]
-    missing = [path.relative_to(root / "poi").as_posix() for path in paths if not path.is_file()]
+    missing = [(path.relative_to(root / "poi") if path.is_relative_to(root / "poi")
+                else path.relative_to(root)).as_posix() for path in paths if not path.is_file()]
     return {"tiles": tiles, "poi": {"present": len(paths) - len(missing),
                                      "expected": len(paths), "missing": missing}}
 
@@ -104,7 +107,7 @@ def _fetch(path, url, tile, stop_event):
     return 0
 
 
-def download_all(progress, stop_event, *, root=ROOT / "maps", regions=tuple(REGIONS),
+def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIONS,
                  include_poi=True, tile_finished=None, tile_error=None):
     """Report completed missing files (including confirmed absent tiles), then return new files."""
     groups = {

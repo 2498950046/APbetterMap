@@ -2,6 +2,7 @@
 maps/tiles/
 maps/poi/
 maps/cache/
+maps/native/
 # 本地截图样本、AI 协作记录
 samples/
 ai/

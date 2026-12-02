@@ -1,4 +1,4 @@
-﻿"""点位分类、检索和可见范围索引。"""
+"""点位分类、检索和可见范围索引。"""
 import base64
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,9 +8,9 @@ import json
 import math
 import re
 
-from .mapdata import ROOT, SIZE
+from .mapdata import NATIVE, ROOT, SIZE
 
-FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js"}
+FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js", "xll": "tc-200000.js"}
 ICONS = ROOT / "maps" / "poi" / "icons"
 # 图标、颜色、默认可见、分类标签
 GROUPS = (
@@ -75,8 +75,10 @@ class POIIndex:
     @classmethod
     def load(cls, region):
         payload = decode(ROOT / "maps" / "poi" / FILES[region])
+        # 瓦片区域：8192 画布，y = 8192 - lat；整图区域：先按自身边长翻转，再平移到画布中央。
+        _, height, offset = NATIVE.get(region, (None, SIZE, 0))
         return cls(Point(str(p["id"]), p["displayName"] or p["categoryLabel"],
-                         p["categoryLabel"], p["map"]["lng"], SIZE-p["map"]["lat"])
+                         p["categoryLabel"], p["map"]["lng"] + offset, height - p["map"]["lat"] + offset)
                    for p in payload["points"] if p["markerType"] != "spawner" and p.get("map"))
 
     def search(self, query):

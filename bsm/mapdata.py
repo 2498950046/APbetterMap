@@ -14,8 +14,13 @@ ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
         else Path(__file__).resolve().parents[1])
 # 只读资源目录（图标等）：打包后在 PyInstaller 的解包目录里。
 RESOURCES = Path(getattr(sys, "_MEIPASS", ROOT))
-REGIONS = {"xysg": "新芽山谷", "fls": "弗利斯城邦"}
+REGIONS = {"xysg": "新芽山谷", "fls": "弗利斯城邦", "xll": "夏露露村"}
 SIZE = 8192
+# 这些区域的底图来自 B站 Wiki 瓦片（z7，8192² 画布）。
+TILE_REGIONS = ("xysg", "fls")
+# 这些区域只有一张整图（来自星原档案室 promilia.wiki），放在 8192 画布正中，切成同规格瓦片复用整套流程。
+# 值：(文件名, 边长, 画布偏移)。点位坐标：x = lng + 偏移，y = 边长 - lat + 偏移。
+NATIVE = {"xll": ("tex_minimap_200000.webp", 2048, 3072)}
 LEVELS = (1, 2, 8)
 
 
@@ -50,7 +55,34 @@ def cache_paths(cache, region, factor):
     return cache / f"{stem}.png", cache / f"{stem}_mask.png"
 
 
+def ensure_native_tiles(root=ROOT / "maps"):
+    """把整图区域切成 256 像素瓦片（maps/tiles/<区域>/x_y.png），已切好且比原图新就跳过。"""
+    for region, (name, size, offset) in NATIVE.items():
+        source = root / "native" / name
+        if not source.is_file():
+            continue
+        target = root / "tiles" / region
+        first = offset // 256 - 16
+        count = size // 256
+        names = [target / f"{first + i}_{first + j}.png" for j in range(count) for i in range(count)]
+        mtime = source.stat().st_mtime_ns
+        if all(n.is_file() and n.stat().st_mtime_ns >= mtime for n in names):
+            continue
+        image = cv2.imread(str(source), cv2.IMREAD_UNCHANGED)
+        if image is None or image.shape[0] != size or image.shape[1] != size:
+            continue
+        if image.ndim == 3 and image.shape[2] == 4:  # 透明处铺深色底
+            alpha = image[:, :, 3:4].astype(np.float32) / 255
+            image = (image[:, :, :3] * alpha + 24 * (1 - alpha)).astype(np.uint8)
+        target.mkdir(parents=True, exist_ok=True)
+        for j in range(count):
+            for i in range(count):
+                tile = image[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256]
+                cv2.imwrite(str(target / f"{first + i}_{first + j}.png"), tile)
+
+
 def build_maps(root=ROOT / "maps", status=None):
+    ensure_native_tiles(root)
     cache = root / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     available = []

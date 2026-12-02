@@ -9,7 +9,7 @@ import numpy as np
 
 from bsm.heading import estimate_heading
 from bsm.locator import CENTER, Fix, Matcher, Tracker
-from bsm.mapdata import ROOT, SIZE, MapData, read_image
+from bsm.mapdata import NATIVE, ROOT, SIZE, MapData, read_image
 from bsm.poi import FILES, POIIndex, Point, decode, enabled
 from bsm.store import UserStore, beijing_now
 
@@ -26,9 +26,11 @@ class PointTests(unittest.TestCase):
                 source = decode(ROOT / "maps" / "poi" / filename)
                 row = next(p for p in source["points"] if p["markerType"] == "chest")
                 point = next(p for p in index.points if p.id == row["id"])
-                self.assertEqual((point.x, point.y), (row["map"]["lng"], SIZE-row["map"]["lat"]))
+                _, height, offset = NATIVE.get(region, (None, SIZE, 0))
+                self.assertEqual((point.x, point.y),
+                                 (row["map"]["lng"] + offset, height - row["map"]["lat"] + offset))
                 self.assertNotIn("实体", index.categories)
-                self.assertGreater(len(index.points), 9000)
+                self.assertGreater(len(index.points), 1000 if region in NATIVE else 9000)
 
     def test_filter_defaults(self):
         for category in ("宝箱", "传送设施", "解谜(水)", "奇波蛋", "闪光调查点", "自定义标记"):
