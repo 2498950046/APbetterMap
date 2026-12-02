@@ -22,7 +22,7 @@ from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
 from .overlay import OverlayWindow, WARNING
-from .poi import Point, enabled
+from .poi import POIIndex, Point, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
 from .imageio import imread_any
@@ -119,7 +119,7 @@ class MapWindow:
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay.coverage = self.visible_coverage
         self.overlay.sweep = self.sweep_view
-        self.overlay.catches = self.map_catches
+        self.overlay.catches = self.visible_catches
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
         self.sync_auto_done()
@@ -245,17 +245,22 @@ class MapWindow:
 
         self.status = tk.StringVar(value="正在检查地图缓存")
         self.done_feedback = tk.StringVar()
+        self.search_feedback = tk.StringVar()
+        self.sampling_notices = []
         display = tk.StringVar(value=self.status.get())
         self.startup_hotkey_hint = tk.StringVar()
         self.migration_notice = tk.StringVar()
         self.startup_hotkey_pending = True
 
         def update_status(*_):
-            display.set(self.done_feedback.get() or self.migration_notice.get()
-                        or self.startup_hotkey_hint.get() or self.status.get())
+            message = (self.done_feedback.get() or self.migration_notice.get()
+                       or self.startup_hotkey_hint.get() or self.status.get())
+            display.set(" · ".join(filter(None, (self.search_feedback.get(),
+                                                  *self.sampling_notices, message))))
 
         self.status.trace_add("write", update_status)
         self.done_feedback.trace_add("write", update_status)
+        self.search_feedback.trace_add("write", update_status)
         self.startup_hotkey_hint.trace_add("write", update_status)
         self.migration_notice.trace_add("write", update_status)
         status_bar = tk.Frame(root, bg=C.STATUS)
@@ -313,6 +318,9 @@ class MapWindow:
         c.bind("<ButtonRelease-1>", self.release)
         c.bind("<Double-Button-1>", self.double)
         c.bind("<B1-Motion>", self.drag)
+        for key in ("Shift_L", "Shift_R"):
+            c.bind(f"<KeyPress-{key}>", self.start_straight_segment)
+            c.bind(f"<KeyRelease-{key}>", self.end_straight_segment)
         c.bind("<Button-3>", self.right_click)
         c.bind("<B3-Motion>", self.pan_drag)
         c.bind("<ButtonRelease-3>", lambda _: setattr(self, "pan_origin", None))
@@ -376,6 +384,10 @@ class MapWindow:
         self.search_box = SearchField(self.search_tab, self.query, "搜索点位名称或分类…")
         self.search_box.pack(fill="x", pady=(0, 8))
         self.search_entry = self.search_box.entry
+        self.search_map_only = False
+        self.search_allowed_ids = None
+        self.search_map_filter = Pill(self.search_tab, self.toggle_search_map_filter,
+                                      "地图上只显示搜索结果", compact=True)
         self.search_list = self.make_list(self.search_tab)
         self.query.trace_add("write", lambda *_: self.refresh_search())
         self.search_entry.bind("<Return>", lambda _: self.jump_first())
@@ -491,6 +503,11 @@ class MapWindow:
 
     def map_catches(self, region):
         return [entry for entry in self.sweep.today_catches() if entry["region"] == region]
+
+    def visible_catches(self, region):
+        if region == self.region and self.search_allowed_ids is not None:
+            return ()
+        return self.map_catches(region)
 
     def refresh_sweep_ui(self):
         stats = self.sweep_stats(self.region)
@@ -1085,6 +1102,23 @@ class MapWindow:
         else:
             results = []
         self.set_list(self.search_list, results, (p.name for p in results), (p.category for p in results))
+        if query:
+            self.search_map_filter.pack(anchor="w", pady=(0, 6), after=self.search_box)
+        else:
+            self.search_map_filter.pack_forget()
+            self.search_map_only = False
+        self.search_map_filter.update_label("地图上只显示搜索结果", self.search_map_only)
+        self.search_feedback.set(f"已筛选：{query} · {len(results)} 个" if self.search_map_only else "")
+        allowed = {p.id for p in results} if self.search_map_only else None
+        if allowed != self.search_allowed_ids:
+            self.search_allowed_ids = allowed
+            self.dirty_layers = True
+            self.overlay_revision += 1
+            self.request_draw()
+
+    def toggle_search_map_filter(self):
+        self.search_map_only = not self.search_map_only
+        self.refresh_search()
 
     def refresh_nearby(self):
         if self.current_tab != "nearby":
@@ -1607,6 +1641,8 @@ class MapWindow:
                 self.show_route_limit()
                 return
             self.stroke = [list(self.map_coords(event))]
+            self.straight_anchor = 0 if getattr(event, "state", 0) & 1 else None
+            self.stroke_corners = set()
             return
         if self.draw_mode == "eraser":
             self.erase_at(event)
@@ -1636,6 +1672,8 @@ class MapWindow:
     def release(self, event):
         if self.draw_mode:
             if self.draw_mode == "pen" and self.stroke is not None:
+                if self.straight_anchor is not None or getattr(event, "state", 0) & 1:
+                    self.extend_stroke(event)
                 self.finish_stroke()
             return
         if self.drag_origin is not None and not self.dragged:
@@ -2260,13 +2298,18 @@ class MapWindow:
             self.lan_dirty = False
         if now - self.lan_published >= .2:
             fix = self.fix
+            version, cells = self.explore_published.get(self.region, (None, None))
+            coverage_key = self.region, version, C.EXPLORED, self.lan.coverage_session
+            if self.lan_state is None or self.lan_state["coverage_key"] != coverage_key:
+                self.lan.publish_explore(self.region, version, cells, C.EXPLORED)
             state = dict(region=self.region, region_name=REGIONS[self.region],
                          x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
                          heading=float(self.heading) if self.heading is not None else None,
                          score=float(fix.score) if fix else None, state=self.chip.text,
                          fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],
                          m_per_px=METERS_PER_PIXEL[self.region], map_ready=self.region in self.maps,
-                         tiles=self.lan.tile_revision, icons=self.lan.icon_revision)
+                         tiles=self.lan.tile_revision, icons=self.lan.icon_revision,
+                         coverage_key=coverage_key, show_explored=self.store.data["show_explored"])
             if state != self.lan_state:
                 self.lan_state = state
                 self.lan.publish_state({**state, "t": time()})
@@ -2410,6 +2453,9 @@ class MapWindow:
                     self.request_draw()
                 elif event == "status":
                     self.status.set(payload)
+                elif event == "sampling_paused":
+                    self.sampling_notices.append(payload)
+                    self.status.set(self.status.get())
                 elif event == "loading":
                     self.show_loading(payload)
                 elif event == "sweep_fix":
@@ -2555,7 +2601,7 @@ class MapWindow:
         if changed_view or self.dirty_layers:
             self.draw_pins(screen, width, height, zoom)
             c.delete("catch-marker")
-            for entry in self.map_catches(self.region):
+            for entry in self.visible_catches(self.region):
                 x, y = screen(entry["x"], entry["y"])
                 c.create_polygon(x, y-7, x+7, y, x, y+7, x-7, y,
                                  fill=C.SWEEP, outline=C.CANVAS, tags="catch-marker")
@@ -2634,6 +2680,8 @@ class MapWindow:
             return
         bar = self.draw_palette = tk.Frame(self.canvas, bg=C.PANEL, highlightthickness=1,
                                           highlightbackground=C.BORDER, padx=8, pady=6)
+        ttk.Label(bar, text="按住 Shift 画直线", style="Muted.TLabel",
+                  background=C.PANEL).pack(anchor="w", pady=(0, 3))
         self.swatches = []
         for color in DRAW_COLORS:
             swatch = tk.Canvas(bar, width=26, height=26, bg=C.PANEL, highlightthickness=0, cursor="hand2")
@@ -2671,12 +2719,25 @@ class MapWindow:
         self.center = self.clamped(start_x-(event.x-x)/zoom, start_y-(event.y-y)/zoom)
         self.request_draw()
 
+    def start_straight_segment(self, _):
+        if self.stroke is not None and self.straight_anchor is None:
+            self.straight_anchor = len(self.stroke) - 1
+
+    def end_straight_segment(self, _=None):
+        if self.stroke is not None and self.straight_anchor is not None:
+            self.stroke_corners.update((self.straight_anchor, len(self.stroke) - 1))
+            self.straight_anchor = None
+
     def extend_stroke(self, event):
-        point = self.map_coords(event)
-        last = self.stroke[-1]
-        if math.dist(point, last) * self.view_zoom() < 2:
-            return
-        self.stroke.append(list(point))
+        point = list(self.map_coords(event))
+        if getattr(event, "state", 0) & 1:
+            self.start_straight_segment(event)
+            self.stroke[self.straight_anchor + 1:] = [point]
+        else:
+            self.end_straight_segment()
+            if math.dist(point, self.stroke[-1]) * self.view_zoom() < 2:
+                return
+            self.stroke.append(point)
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         zoom = self.view_zoom()
         coords = [v for p in self.stroke for v in screen_point(*p, self.center, zoom, width, height)]
@@ -2701,12 +2762,13 @@ class MapWindow:
         self.status.set(ROUTE_LIMIT_NOTICE)
 
     def finish_stroke(self):
+        self.end_straight_segment()
         points, self.stroke = self.stroke, None
         self.clear_stroke_preview()
         if len(self.drawings()) >= MAX_STROKES:
             self.show_route_limit()
             return
-        stroke = new_stroke(points, self.pen_color, self.view_zoom())
+        stroke = new_stroke(points, self.pen_color, self.view_zoom(), self.stroke_corners)
         if stroke:
             self.drawings().append(stroke)
             self.drawing_undo.append(("add", self.region, stroke))
@@ -2768,9 +2830,9 @@ class MapWindow:
             coords = [v for p in stroke["points"] for v in screen(*p)]
             if stroke_id not in self.drawing_items:
                 shadow = c.create_line(*coords, fill="#10151F", width=7, capstyle="round", joinstyle="round",
-                                       smooth=True, arrow="last", arrowshape=(14, 16, 7), tags=("drawing",))
+                                       arrow="last", arrowshape=(14, 16, 7), tags=("drawing",))
                 line = c.create_line(*coords, fill=stroke["color"], width=4, capstyle="round",
-                                     joinstyle="round", smooth=True, arrow="last", arrowshape=(12, 14, 5),
+                                     joinstyle="round", arrow="last", arrowshape=(12, 14, 5),
                                      tags=("drawing", "fixed-color"))
                 self.drawing_items[stroke_id] = (shadow, line)
             else:
@@ -2803,9 +2865,12 @@ class MapWindow:
         extras = self.extra_points(region)
         done = self.store.done(region)
         filters = self.store.data["filters"]
+        allowed = self.search_allowed_ids if region == self.region else None
+        if index is None and allowed is not None:
+            index = POIIndex(())
         if index:
             points = index.visible(center, zoom, width, height, filters, done,
-                                   self.hide_done.get(), extras, selected)
+                                   self.hide_done.get(), extras, selected, allowed)
         else:
             points = [p for p in extras if enabled(p.category, filters) or p == selected]
         return points, done

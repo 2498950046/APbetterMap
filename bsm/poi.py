@@ -121,7 +121,8 @@ class POIIndex:
         query = query.strip().casefold()
         return (p for p, name, label in self.search_text if query in name or query in label)
 
-    def visible(self, center, zoom, width, height, filters, done, hide_done, extras=(), selected=None):
+    def visible(self, center, zoom, width, height, filters, done, hide_done, extras=(), selected=None,
+                allowed_ids=None):
         x, y = center
         dx, dy = (width/2+12)/zoom, (height/2+12)/zoom
         candidates = list(extras)
@@ -134,12 +135,16 @@ class POIIndex:
             if abs(p.x-x) > dx or abs(p.y-y) > dy:
                 continue
             landmark = CATEGORIES.get(p.category, FALLBACK)[0] in LANDMARKS
-            if p != selected and (not enabled(p.category, filters)
-                                  or (hide_done and p.id in done) or (zoom < .25 and not landmark)):
+            if allowed_ids is not None:
+                # 搜索筛选时缩小也保留（防重叠格子仍限制密度），方便一眼看全图分布。
+                if p.id not in allowed_ids or (hide_done and p.id in done and p != selected):
+                    continue
+            elif p != selected and (not enabled(p.category, filters)
+                                    or (hide_done and p.id in done) or (zoom < .25 and not landmark)):
                 continue
             # 排序只看固定优先级，不看离视图中心多远：移动时显示哪些点保持稳定，不会闪。
             ranked.append((p != selected, not landmark, p.category, p.id, p))
-        if selected and all(entry[-1] != selected for entry in ranked):
+        if allowed_ids is None and selected and all(entry[-1] != selected for entry in ranked):
             if abs(selected.x-x) <= dx and abs(selected.y-y) <= dy:
                 ranked.append((False, False, "", selected.id, selected))
         result = []

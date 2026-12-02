@@ -30,6 +30,7 @@ class WinOcr:
         self._lock = Lock()
         self._engine = None
         self._failed = False
+        self._recognize_failures = 0
 
     def _ensure_engine(self):
         if self._failed:
@@ -94,10 +95,16 @@ class WinOcr:
                 bitmap, pixel_format, alpha = self._bitmap
                 with bitmap.create_copy_from_buffer(buf, pixel_format, w, h, alpha) as bmp:
                     result = asyncio.run(self._read(engine, bmp))
-                return " ".join(line.text.replace(" ", "") for line in result.lines)
+                text = " ".join(line.text.replace(" ", "") for line in result.lines)
             except Exception:  # noqa: BLE001
-                self.disable()
+                if self._recognize_failures == 0:
+                    logging.exception("Windows OCR 识别失败")
+                self._recognize_failures += 1
+                if self._recognize_failures >= 5:
+                    self.disable()
                 return ""
+            self._recognize_failures = 0
+            return text
 
 
 _DEFAULT_OCR = WinOcr()

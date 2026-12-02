@@ -66,6 +66,7 @@ p { margin:4px 0 0; color:var(--muted) }
   <strong id="region">地图</strong>
   <span id="status" role="status">正在连接</span>
   <button id="follow" aria-pressed="true">跟随</button>
+  <button id="explore" aria-pressed="true">扫图记录</button>
   <button id="sweepButton" aria-expanded="false">刷奇波</button>
   <button id="theme" aria-label="切换主题">◐</button>
 </header>
@@ -140,6 +141,32 @@ function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
 }
 
 let sweep = null, sweepRequest = 0;
+let showExplored, coverage = null, coverageRequest = null;
+
+function loadCoverage() {
+  const key = JSON.stringify(state.coverage_key);
+  if (!showExplored || !state.coverage_key || coverageRequest === key) return;
+  coverageRequest = key;
+  const image = new Image();
+  image.onload = () => {
+    if (coverageRequest !== key) return;
+    coverage = image;
+    needsDraw = true;
+  };
+  image.onerror = () => {
+    if (coverageRequest === key) coverageRequest = null;
+  };
+  image.src = "/api/explore?region=" + encodeURIComponent(state.region) +
+              "&v=" + encodeURIComponent(key);
+}
+
+$("explore").onclick = () => {
+  showExplored = !showExplored;
+  $("explore").setAttribute("aria-pressed", String(showExplored));
+  loadCoverage();
+  needsDraw = true;
+};
+
 async function loadSweep() {
   if (!state.region) return;
   const request = ++sweepRequest;
@@ -264,6 +291,7 @@ function useState(next) {
     categories = {};
     poiVersion = -1;
     sweep = null;
+    coverage = coverageRequest = null;
   }
   const now = performance.now();
   const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
@@ -272,6 +300,11 @@ function useState(next) {
     from:previous || {x:next.x, y:next.y, heading:next.heading}
   } : null;
   state = next;
+  if (showExplored === undefined) {
+    showExplored = state.show_explored ?? true;
+    $("explore").setAttribute("aria-pressed", String(showExplored));
+  }
+  loadCoverage();
   if (firstFix && state.fix) {
     if (following) follow(true);
     firstFix = false;
@@ -540,6 +573,9 @@ function frame(now) {
       for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
     }
     trimTiles();
+    if (showExplored && coverage && state.map_ready) {
+      ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
+    }
     drawSweep();
     drawPins();
     drawCatches();

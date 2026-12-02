@@ -57,6 +57,7 @@ class FakeLan:
         self.lock = Lock()
         self.clients = 0
         self.tile_revision = self.icon_revision = 0
+        self.coverage_session = "test"
         self.actions = SimpleQueue()
         self.publish_state = Mock()
         self.publish_pois = Mock()
@@ -365,6 +366,30 @@ class UISmokeTests(unittest.TestCase):
         label = tip.tip_label
         tip.destroy()
         self.assertFalse(label.winfo_exists())
+
+    def test_search_map_filter_toggles_hidden_gather_pins(self):
+        w = self.win
+        self.select(w.region_picker, REGION)
+        ore = Point("ore", "星辉矿", "采集物", POINT.x + 60, POINT.y)
+        w.pois[REGION] = POIIndex([POINT, ore])
+        w.store.data["filters"].update({"采集物": False, POINT.category: True})
+        self.select(w.tab_bar, "search")
+        w.query.set("星辉矿")
+        visible = lambda zoom: w.visible_pins(REGION, (POINT.x, POINT.y), zoom, 400, 400, POINT)[0]
+        self.assertEqual(visible(1), [POINT])
+        w.dirty_layers = False
+        self.press(w.search_map_filter)
+        self.assertTrue(w.dirty_layers)
+        self.assertEqual(visible(1), [ore])
+        self.assertEqual(visible(.2), [ore])  # 搜索筛选缩小时仍显示
+        self.assertEqual(w.search_feedback.get(), "已筛选：星辉矿 · 1 个")
+        self.press(w.search_map_filter)
+        self.assertEqual(visible(1), [POINT])
+        self.press(w.search_map_filter)
+        w.query.set("")
+        self.assertEqual(visible(1), [POINT])
+        self.assertFalse(w.search_map_only)
+        self.assertFalse(w.search_map_filter.winfo_manager())
 
     def test_sidebar_completion_and_explore(self):
         w = self.win

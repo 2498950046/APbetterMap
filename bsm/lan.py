@@ -16,7 +16,9 @@ from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
+from PIL import Image, ImageColor
 
+from .explore import COVERAGE_ALPHA, SIDE
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
 from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
 from .render import pin
@@ -165,6 +167,8 @@ class LanServer:
         self.version = 0
         self.sweep_data = {}
         self.sweep_version = 0
+        self.coverage = {}
+        self.coverage_session = secrets.token_hex(6)
         self._sweep_actions = SimpleQueue()
         self._sweep_pending = 0
         self.tile = lru_cache(maxsize=300)(encode_tile)
@@ -224,6 +228,18 @@ class LanServer:
         self.tile.cache_clear()
         self.tile = lru_cache(maxsize=300)(encode_tile)
         self.tile_revision = secrets.token_hex(6)
+
+    def publish_explore(self, region, version, cells, color):
+        image = Image.new("RGBA", (SIDE, SIDE), (*ImageColor.getrgb(color), 0))
+        if cells is not None:
+            mask = cv2.GaussianBlur(cells, (0, 0), 1.0)
+            image.putalpha(Image.fromarray(mask).point(lambda value: int(255 * COVERAGE_ALPHA)
+                                                       if value >= 110 else 0))
+        output = BytesIO()
+        image.save(output, format="PNG")
+        etag = f'"{self.coverage_session}-{region}-{version}-{color[1:]}"'
+        with self.lock:
+            self.coverage[region] = etag, output.getvalue()
 
     def refresh_icons(self):
         pin_png.cache_clear()
@@ -319,12 +335,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         logging.debug("手机同步 %s %s", self.command, code)
 
-    def reply(self, code, body=b"", mime="text/plain; charset=utf-8", cache="no-store", cookie=None):
+    def reply(self, code, body=b"", mime="text/plain; charset=utf-8", cache="no-store", cookie=None,
+              etag=None):
         self.send_response(code)
         self.send_header("Content-Type", mime)
-        if code != 204:
+        if code not in (204, 304):
             self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if mime.startswith("text/html"):
@@ -391,6 +410,18 @@ class Handler(BaseHTTPRequestHandler):
                 version = self.lan.version
             self.reply(200, json_bytes(dict(version=version, points=points, categories=categories)),
                        "application/json")
+        elif path == "/api/explore":
+            with self.lan.lock:
+                region = query.get("region", [self.lan.state.get("region")])[0]
+                coverage = self.lan.coverage.get(region)
+            if coverage is None:
+                self.reply(404)
+                return
+            etag, png = coverage
+            tags = self.headers.get("If-None-Match", "").split(",")
+            unchanged = any(tag.strip().removeprefix("W/") in ("*", etag) for tag in tags)
+            self.reply(304 if unchanged else 200, b"" if unchanged else png,
+                       "image/png", "private, no-cache", etag=etag)
         elif path == "/api/sweep":
             region = query.get("region", [""])[0]
             if region not in REGIONS:

@@ -21,6 +21,7 @@ MINIMAP_RADIUS = 120
 DEFAULT_SCALE = 1.74
 MAX_JUMP = 400
 SAVE_DELAY = 30
+COVERAGE_ALPHA = .30
 
 
 # 玩家反馈游戏内扫描范围约 100 米；可在「图层」页调整。
@@ -176,7 +177,7 @@ def tint_image(image, cells, center, zoom, width, height, offset, color):
     box = (x0, y0, x1, y1)
     inside = inside[y0:y1, x0:x1]
     region = image.crop(box)
-    region.paste(color, (0, 0, *region.size), Image.fromarray((inside * .30).astype(np.uint8)))
+    region.paste(color, (0, 0, *region.size), Image.fromarray((inside * COVERAGE_ALPHA).astype(np.uint8)))
     edge = cv2.morphologyEx(inside, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     halo = cv2.dilate(edge, np.ones((3, 3), np.uint8))
     region.paste((16, 21, 31), (0, 0, *region.size), Image.fromarray((halo * .55).astype(np.uint8)))

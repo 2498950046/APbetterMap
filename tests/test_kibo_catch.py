@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -50,6 +52,35 @@ def _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=False, bg=(170, 1
 
 
 class KiboCatchTests(unittest.TestCase):
+    def test_recognition_disables_after_five_consecutive_failures(self):
+        class Engine:
+            max_image_dimension = 1000
+
+            async def recognize_async(self, bitmap):
+                return recognize(bitmap)
+
+        recognize = Mock(side_effect=[RuntimeError("winrt")] * 4
+                         + [SimpleNamespace(lines=[SimpleNamespace(text="星 彩")])]
+                         + [RuntimeError("winrt")] * 5)
+        ocr = WinOcr()
+        ocr._engine = Engine()
+        ocr._bitmap = Mock(create_copy_from_buffer=lambda *_: nullcontext(None)), None, None
+        ocr._buffer = Mock()
+        frame = np.zeros((120, 120, 3), dtype=np.uint8)
+        with self.assertLogs(level="WARNING") as logs:
+            for _ in range(4):
+                self.assertEqual(ocr.recognize(frame), "")
+                self.assertFalse(ocr.unavailable)
+            self.assertEqual(ocr.recognize(frame), "星彩")
+            for _ in range(4):
+                self.assertEqual(ocr.recognize(frame), "")
+                self.assertFalse(ocr.unavailable)
+            self.assertEqual(ocr.recognize(frame), "")
+            self.assertTrue(ocr.unavailable)
+            self.assertEqual(ocr.recognize(frame), "")
+        self.assertEqual(recognize.call_count, 10)
+        self.assertEqual(sum(bool(record.exc_info) for record in logs.records), 2)
+
     def test_rejects_dark_and_non_catch_screens(self):
         dark = np.full((720, 1280, 3), 30, dtype=np.uint8)
         self.assertFalse(analyze_catch_frame(dark, ocr_fn=lambda _: "异色小夜蝠").is_catch_screen)

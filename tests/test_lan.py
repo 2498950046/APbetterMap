@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from bsm.lan import LanServer, is_local_ipv4
+from bsm.explore import SIDE
 from bsm.poi import Point
 from bsm.store import UserStore
 
@@ -82,6 +83,26 @@ class LanTests(unittest.TestCase):
             self.request(path, **options)
         self.assertEqual(caught.exception.code, code)
         caught.exception.close()
+
+    def test_explore_png_requires_auth_and_revalidates_by_version(self):
+        endpoint = "/api/explore"
+        self.assert_status(403, endpoint)
+        with self.request("/?k=" + self.server.token) as response:
+            self.assertIn("扫图记录".encode(), response.read())
+        cells = np.full((SIDE, SIDE), 255, dtype=np.uint8)
+        self.server.publish_explore("xysg", 1, cells, "#FFD978")
+        with self.request(endpoint) as response:
+            self.assertEqual(response.headers["Content-Type"], "image/png")
+            etag = response.headers["ETag"]
+            with Image.open(BytesIO(response.read())) as image:
+                self.assertEqual(image.size, (SIDE, SIDE))
+                self.assertEqual(image.getpixel((0, 0)), (255, 217, 120, 76))
+        self.assert_status(304, endpoint, headers={"If-None-Match": etag})
+        self.server.publish_explore("xysg", 2, None, "#FFD978")
+        with self.request(endpoint, headers={"If-None-Match": etag}) as response:
+            self.assertNotEqual(response.headers["ETag"], etag)
+            with Image.open(BytesIO(response.read())) as image:
+                self.assertEqual(image.getpixel((0, 0))[-1], 0)
 
     def test_token_cookie_state_and_nonlocal_client(self):
         self.assert_status(403, "/")

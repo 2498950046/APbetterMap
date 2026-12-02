@@ -1,6 +1,7 @@
 """蓝原更好的地图（APbetterMap）入口。"""
 import argparse
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
@@ -43,6 +44,11 @@ class LiveWorker:
         self.asset_results = SimpleQueue()
         self.map_retry = Event()
         self.region = region
+        self.tracking_selection = 0, region
+        self.tracking_maps = None
+        self.sampling_errors = {"自动标记": deque(), "刷奇波识别": deque()}
+        self.sampling_logged = set()
+        self.sampling_paused = set()
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
 
@@ -188,20 +194,59 @@ class LiveWorker:
                 maps = self.reload_requested() or {}
             if self.stop.is_set() or not maps:
                 return
-            matcher = Matcher(maps)
-            capture = Capture()
-            try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    self.track(capture, matcher, executor)
-            finally:
-                capture.close()
+            self.tracking_maps = maps
+            failures = deque()
+            while not self.stop.is_set():
+                try:
+                    matcher = Matcher(self.tracking_maps)
+                    capture = Capture()
+                    try:
+                        with ThreadPoolExecutor(max_workers=1) as executor:
+                            self.track(capture, matcher, executor)
+                    finally:
+                        capture.close()
+                    return
+                except Exception:
+                    logging.exception("地图工作线程错误")
+                    if self.stop.is_set():
+                        return
+                    if self.count_recent_failure(failures) > 5:
+                        self.status("运行错误，请查看日志")
+                        return
+                    self.status("定位出错，正在重启定位…")
+                    if self.stop.wait(1):
+                        return
         except Exception:
             logging.exception("地图工作线程错误")
             self.status("运行错误，请查看日志")
 
+    @staticmethod
+    def count_recent_failure(failures):
+        now = perf_counter()
+        while failures and now - failures[0] > 60:
+            failures.popleft()
+        failures.append(now)
+        return len(failures)
+
+    def sample_optional(self, feature, sample, *args):
+        if feature in self.sampling_paused:
+            return
+        try:
+            sample(*args)
+        except Exception as error:
+            key = feature, type(error)
+            if key not in self.sampling_logged:
+                self.sampling_logged.add(key)
+                logging.exception("%s出错", feature)
+            if self.count_recent_failure(self.sampling_errors[feature]) >= 3:
+                self.sampling_paused.add(feature)
+                suffix = "（详见日志）" if feature == "自动标记" else ""
+                self.events.put(("sampling_paused", f"{feature}出错，已暂停{suffix}"))
+
     def track(self, capture, matcher, executor):
-        tracker = Tracker(matcher, self.region)
-        generation = epoch = 0
+        generation, region = self.tracking_selection
+        tracker = Tracker(matcher, region)
+        epoch = 0
         pending = None
         last_time = None
         previous_state = None
@@ -210,6 +255,7 @@ class LiveWorker:
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
+                self.tracking_maps = refreshed
                 matcher = Matcher(refreshed)
                 tracker = Tracker(matcher, tracker.region)
                 epoch += 1
@@ -217,6 +263,7 @@ class LiveWorker:
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
+                    self.tracking_selection = generation, region
                     tracker = Tracker(matcher, region)
                     epoch += 1
             except Empty:
@@ -273,18 +320,14 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
-            if self.sweep_active.is_set():
-                try:
-                    sweep.sample(start, snapshot, fix if located else None, generation)
-                except (OSError, cv2.error):
-                    logging.debug("刷奇波抓屏失败", exc_info=True)
-            elif sweep.active:
-                sweep.reset()
-            try:
-                sweep.sample_auto(start, snapshot, fix if located else None, generation,
-                                  self.auto_done_options)
-            except (OSError, cv2.error):
-                logging.debug("自动标记抓屏失败", exc_info=True)
+            if "刷奇波识别" not in self.sampling_paused:
+                args = start, snapshot, fix if located else None, generation
+                if self.sweep_active.is_set():
+                    self.sample_optional("刷奇波识别", sweep.sample, *args)
+                elif sweep.active:
+                    self.sample_optional("刷奇波识别", sweep.reset)
+            self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
+                                 fix if located else None, generation, self.auto_done_options)
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 

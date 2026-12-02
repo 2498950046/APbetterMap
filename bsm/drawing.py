@@ -32,11 +32,16 @@ def simplify(points, epsilon):
     return [list(p) for p, k in zip(points, keep) if k]
 
 
-def new_stroke(points, color, zoom):
+def new_stroke(points, color, zoom, corners=()):
     """把一笔原始坐标整理成可保存的线：按当前缩放简化（约 1.5 屏幕像素误差），太短的丢弃。"""
     if len(points) < 2:
         return None
-    simplified = simplify(points, 1.5 / max(zoom, 1e-6))[:MAX_POINTS]
+    epsilon = 1.5 / max(zoom, 1e-6)
+    breaks = sorted({0, len(points) - 1, *corners})
+    simplified = [list(points[0])]
+    for start, end in zip(breaks, breaks[1:]):
+        simplified.extend(simplify(points[start:end + 1], epsilon)[1:])
+    simplified = simplified[:MAX_POINTS]
     if len(simplified) < 2:
         return None
     total = sum(math.dist(a, b) for a, b in zip(simplified, simplified[1:]))

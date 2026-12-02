@@ -102,6 +102,22 @@ class DrawingWindowTests(unittest.TestCase):
                 self.assertEqual(win.store.data["drawings"]["xysg"], [])
                 win.undo_last()  # 画线模式下 Ctrl+Z 撤销的是画线
                 self.assertEqual(len(win.store.data["drawings"]["xysg"]), 1)
+                win.set_draw_mode("pen")
+                win.press(ev(100, 100))
+                win.drag(ev(130, 130))
+                win.start_straight_segment(None)
+                win.drag(SimpleNamespace(x=160, y=180, state=1))
+                win.drag(SimpleNamespace(x=200, y=110, state=1))
+                self.assertEqual(win.stroke[1:], [list(win.map_coords(ev(130, 130))),
+                                                  list(win.map_coords(ev(200, 110)))])
+                win.end_straight_segment()
+                win.drag(ev(230, 150))
+                win.release(ev(230, 150))
+                straight = win.drawings()[-1]["points"][1:3]
+                self.assertEqual(straight, [list(win.map_coords(ev(130, 130))),
+                                            list(win.map_coords(ev(200, 110)))])
+                win.undo_last()
+                self.assertEqual(len(win.drawings()), 1)
                 win.set_draw_mode(None)
                 win.worker.stop.set()
             finally:
