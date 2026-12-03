@@ -1,4 +1,5 @@
 """Local map sharing. HTTP handlers only use published data and enqueue actions."""
+from concurrent.futures import Future, TimeoutError
 from functools import lru_cache
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +13,8 @@ import re
 import secrets
 import socket
 from threading import BoundedSemaphore, Event, Lock, Thread
-import time
+import subprocess
+import sys
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
@@ -37,6 +39,10 @@ ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
 SSE_CLIENT_LIMIT = 12
 SSE_PING_SECONDS = 10
+ACCEPT_FAILURE_LIMIT = 50
+POI_LIMIT = 3000
+SWEEP_CONFLICT = "扫图记录已更新，请刷新后重试"
+DESTRUCTIVE_SWEEP_ACTIONS = ("clear", "undo_clear")
 
 
 @lru_cache(maxsize=len(REGIONS) * 2)
@@ -62,8 +68,41 @@ def is_local_ipv4(value):
     return any(address in network for network in LOCAL_NETWORKS)
 
 
+def windows_lan_addresses():
+    # Include secondary IPv4 addresses and virtual adapters, with physical default routes first.
+    script = """
+    Get-NetIPConfiguration -All | ForEach-Object {
+        if ($_.NetAdapter.Status -ne 'Up') { return }
+        $physical = $_.NetAdapter.HardwareInterface -and
+            $_.InterfaceDescription -notmatch 'VPN|Virtual|TAP|Tunnel|WireGuard'
+        $rank = if ($physical -and $_.IPv4DefaultGateway) { 0 }
+                elseif ($physical) { 1 }
+                elseif ($_.IPv4DefaultGateway) { 2 }
+                else { 3 }
+        foreach ($ip in $_.IPv4Address) { "$rank $($ip.IPAddress)" }
+    }
+    """
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="ascii", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=8, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ranked = {}
+    for line in result.stdout.splitlines():
+        rank, _, ip = line.strip().partition(" ")
+        if rank in ("0", "1", "2", "3") and is_local_ipv4(ip) and not ip.startswith("127."):
+            ranked[ip] = min(int(rank), ranked.get(ip, 3))
+    return sorted(ranked, key=lambda ip: (ip.startswith("169.254."), ranked[ip], IPv4Address(ip)))
+
+
 def lan_addresses():
+    preferred = windows_lan_addresses() if sys.platform == "win32" else []
+    if preferred:
+        return preferred
     addresses = set()
+    default = None
     try:
         addresses.update(info[4][0] for info in socket.getaddrinfo(
             socket.gethostname(), None, socket.AF_INET))
@@ -72,10 +111,12 @@ def lan_addresses():
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect(("192.0.2.1", 9))  # Select the default interface without sending packets.
-            addresses.add(probe.getsockname()[0])
+            default = probe.getsockname()[0]
+            addresses.add(default)
     except OSError:
         pass
-    return sorted(ip for ip in addresses if is_local_ipv4(ip) and not ip.startswith("127."))
+    return sorted((ip for ip in addresses if is_local_ipv4(ip) and not ip.startswith("127.")),
+                  key=lambda ip: (ip.startswith("169.254."), ip != default, IPv4Address(ip)))
 
 
 def load_token(path):
@@ -143,6 +184,10 @@ def encode_tile(data, level, tx, ty):
     return jpeg.tobytes() if ok else None
 
 
+class AcceptError(Exception):
+    """Propagate accept failures through socketserver's OSError handler."""
+
+
 class LocalHTTPServer(ThreadingHTTPServer):
     request_queue_size = 32
 
@@ -158,6 +203,14 @@ class LocalHTTPServer(ThreadingHTTPServer):
             self.allow_reuse_address = False
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def get_request(self):
+        try:
+            return super().get_request()
+        except BlockingIOError:
+            raise
+        except OSError as error:
+            raise AcceptError() from error
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -188,10 +241,12 @@ class LanServer:
         self.region_payload_lock = Lock()
         self.stopped = Event()
         self.http = self.thread = None
+        self.failed = False
         self.clients = 0
         self._pending = 0
         self.state = {}
         self.points = {}
+        self.poi_metadata = {}
         self.version = 0
         self.coverage = {}
         self.coverage_session = secrets.token_hex(6)
@@ -215,6 +270,7 @@ class LanServer:
         self.page = page.read_bytes()
         self.token = load_token(self.token_path)
         self.stopped = Event()
+        self.failed = False
         candidates = range(port, min(port + 10, 65535) + 1) if port else (0,)
         for candidate in candidates:
             try:
@@ -236,17 +292,21 @@ class LanServer:
                 try:
                     http.handle_request()
                     failures = 0
-                except OSError:
+                except (OSError, AcceptError):
                     # 睡眠唤醒、换网卡时 select/accept 可能报错一次；连续出错才放弃。
                     failures += 1
                     if failures == 1:
                         logging.warning("手机同步收请求出错，继续运行", exc_info=True)
-                    if failures >= 50:
-                        raise
-                    time.sleep(min(1, .05 * failures))
+                    if failures >= ACCEPT_FAILURE_LIMIT:
+                        logging.exception("手机同步监听已中断")
+                        break
+                    http.stopped.wait(min(1, .05 * failures))
         finally:
+            failed = not http.stopped.is_set()
+            http.stopped.set()
             http.server_close()
             self.http = None
+            self.failed = failed
 
     def stop(self, wait=True):
         self.stopped.set()
@@ -296,12 +356,14 @@ class LanServer:
         self.icon_revision = secrets.token_hex(6)
 
     def publish_pois(self, region, points, filters, done, hide_done=False):
+        points = list(points)
         visible = [p for p in points if enabled(p.category, filters)
                    and (not hide_done or p.id not in done)]
-        visible.sort(key=lambda p: (CATEGORIES.get(p.category, FALLBACK)[0] not in LANDMARKS,
+        visible.sort(key=lambda p: (p.category != "自定义标记",
+                                    CATEGORIES.get(p.category, FALLBACK)[0] not in LANDMARKS,
                                     p.category, p.id))
         records, categories, ids = [], {}, set()
-        for p in visible[:3000]:
+        for p in visible:
             group, color, _ = CATEGORIES.get(p.category, FALLBACK)
             categories[p.category] = {"icon": ICON_KEYS.get(p.category, ICON_KEYS[None]),
                                       "color": color, "group": group, "game_icon": p.category in GAME_ICONS}
@@ -309,9 +371,30 @@ class LanServer:
                                 done=p.id in done))
             if p.category != "自定义标记":
                 ids.add(p.id)
+        marker_count = sum(p.category == "自定义标记" for p in visible)
         with self.lock:
-            self.points[region] = (records, categories, ids)
+            self.points[region] = records, categories, ids
+            self.poi_metadata[region] = len(visible) < len(points), marker_count
             self.version += 1
+
+    def poi_payload(self, region, center=None):
+        with self.lock:
+            points, categories, _ = self.points.get(region, ((), {}, ()))
+            filtered, marker_count = self.poi_metadata.get(region, (False, 0))
+            version, state = self.version, self.state
+        nearby = None
+        if len(points) > max(POI_LIMIT, marker_count):
+            if center is None:
+                center = (state["x"], state["y"]) if state.get("fix") and state["region"] == region else (
+                    SIZE / 2, SIZE / 2)
+            x, y = center
+            markers, ordinary = points[:marker_count], points[marker_count:]
+            nearby = max(0, POI_LIMIT - marker_count)
+            if nearby:
+                ordinary = sorted(ordinary, key=lambda p: (p["x"] - x)**2 + (p["y"] - y)**2)
+            points = markers + ordinary[:nearby]
+        return dict(version=version, points=points, categories=categories,
+                    filtered=filtered, nearby=nearby)
 
     def enqueue_done(self, region, point_id, done, stopped):
         with self.lock:
@@ -339,13 +422,30 @@ class LanServer:
                 self.spawn_images[region] = payload["spawn_key"], spawn_images
             self.sweep_version += 1
 
-    def enqueue_sweep_action(self, region, action, stopped):
-        if region not in REGIONS or action not in ("toggle", "visibility", "clear", "undo_clear", "spawn"):
+    def enqueue_sweep_action(self, region, action, stopped, *, done=None, day=None,
+                             revision=None, result=None):
+        if region not in REGIONS or action not in ("record", "toggle", "visibility", "clear", "undo_clear", "spawn"):
             return 400
+        if action == "record":
+            if type(done) is not bool:
+                return 400
+            action = "toggle"
         with self.lock:
+            if action in DESTRUCTIVE_SWEEP_ACTIONS:
+                data = self.sweep_data.get(region, {})
+                if (not isinstance(day, str) or not isinstance(revision, str) or result is None
+                        or day != data.get("day") or revision != data.get("revision")):
+                    return 409
+                item = (region, action, day, revision, result)
+            elif done is None:
+                item = (region, action)  # Cached phone pages use toggle semantics.
+            elif type(done) is bool:
+                item = (region, action, done)
+            else:
+                return 400
             if self._sweep_pending >= 128 or stopped.is_set():
                 return 503
-            self._sweep_actions.put((region, action))
+            self._sweep_actions.put(item)
             self._sweep_pending += 1
             return 202
 
@@ -475,11 +575,14 @@ class Handler(BaseHTTPRequestHandler):
             if region not in REGIONS:
                 self.reply(404)
                 return
-            with self.lan.lock:
-                points, categories, _ = self.lan.points.get(region, ((), {}, ()))
-                version = self.lan.version
-            self.reply(200, json_bytes(dict(version=version, points=points, categories=categories)),
-                       "application/json")
+            center = None
+            try:
+                x, y = (float(query.get(axis, [""])[0]) for axis in ("x", "y"))
+                if 0 <= x <= SIZE and 0 <= y <= SIZE:
+                    center = x, y
+            except ValueError:
+                pass
+            self.reply(200, json_bytes(self.lan.poi_payload(region, center)), "application/json")
         elif path == "/api/spawn":
             with self.lan.lock:
                 region = query.get("region", [self.lan.state.get("region")])[0]
@@ -577,7 +680,22 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(region, str) or not isinstance(action, str):
                 self.reply(400)
                 return
-            self.reply(self.lan.enqueue_sweep_action(region, action, self.server.stopped))
+            result = Future() if action in DESTRUCTIVE_SWEEP_ACTIONS else None
+            status = self.lan.enqueue_sweep_action(region, action, self.server.stopped,
+                                                   done=payload.get("done"), day=payload.get("day"),
+                                                   revision=payload.get("revision"), result=result)
+            if status == 202 and result is not None:
+                try:
+                    status = result.result(timeout=2)
+                except TimeoutError:
+                    if result.cancel():
+                        status = 503
+                    else:
+                        try:
+                            status = result.result(timeout=2)
+                        except TimeoutError:
+                            status = 503
+            self.reply(status, SWEEP_CONFLICT.encode("utf-8") if status == 409 else b"")
             return
         try:
             payload = json.loads(self.rfile.read(int(length)))

@@ -315,6 +315,40 @@ class PresetOverlayViewport:
             image.alpha_composite(layer, source=(left, top, left + width, top + height))
 
 
+def clipped_route(points, screen, width, height):
+    """Return visible line runs with the arrow only at the original endpoint."""
+    margin = 20
+    rect = (-margin, -margin, width + 2 * margin, height + 2 * margin)
+
+    def inside(point):
+        return -margin <= point[0] < width + margin and -margin <= point[1] < height + margin
+
+    runs = []
+    start = screen(*points[0])
+    coords = []
+    for point in points[1:]:
+        end = screen(*point)
+        if inside(start) and inside(end):
+            visible, a, b = True, start, end
+        else:
+            visible, a, b = cv2.clipLine(rect, tuple(map(round, start)), tuple(map(round, end)))
+            if inside(start):
+                a = start
+            if inside(end):
+                b = end
+        if visible:
+            if not coords:
+                coords.extend(a)
+            coords.extend(b)
+        if not inside(end) and coords:
+            runs.append((tuple(coords), "none"))
+            coords = []
+        start = end
+    if coords:
+        runs.append((tuple(coords), "last"))
+    return runs
+
+
 def screen_point(x, y, center, zoom, width, height):
     return width/2+(x-center[0])*zoom, height/2+(y-center[1])*zoom
 

@@ -5,7 +5,8 @@ import logging
 import math
 from pathlib import Path
 import re
-from time import perf_counter
+from threading import Lock, Thread
+from time import perf_counter, sleep
 import uuid
 
 import cv2
@@ -15,12 +16,14 @@ from .explore import ExploreGrid, cell_point, playable_mask, scan_radius
 from .imageio import imwrite_any
 from .mapdata import ROOT, SIZE
 from .render import METERS_PER_PIXEL, PALETTES, spawn_overlay_png
-from .store import BEIJING, DEFAULT_FOOT_RADIUS, DEFAULT_MOUNT_RADIUS, _clean_sweep
+from .store import BEIJING, DEFAULT_FOOT_RADIUS, DEFAULT_MOUNT_RADIUS, _clean_sweep, accepted_game_day
 
 SPAWN_RANGE_METERS = 40
 SWEEP_RADIUS_METERS = DEFAULT_MOUNT_RADIUS
 SWEEP_FOOT_RADIUS_METERS = DEFAULT_FOOT_RADIUS
 FIX_GAP_SECONDS = 2
+MAX_SWEEP_SPEED = 60  # 米/秒，给骑乘、加速和定位波动留余量
+SWEEP_FIX_TOLERANCE = 5  # 米
 VERSION_INTERVAL_SECONDS = 0.25
 MASK_SCALE = 4
 MASK_SIZE = SIZE // MASK_SCALE
@@ -103,20 +106,58 @@ def save_catch_image(frame_bgr, day, catch_id, region, label="", root=None, exis
         target = catches_root / safe_day / fname
     target.parent.mkdir(parents=True, exist_ok=True)
     imwrite_any(target, frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-    prune_catch_images(catches_root, target)
+    schedule_catch_prune(catches_root, target)
     return target.relative_to(base.resolve()).as_posix()
 
 
+_PRUNE_LOCK = Lock()
+_PRUNE_DUE = {}
+_PRUNE_PENDING = {}
+
+
+def schedule_catch_prune(catches_root, newest):
+    with _PRUNE_LOCK:
+        running = catches_root in _PRUNE_PENDING
+        _PRUNE_PENDING[catches_root] = newest
+        if running:
+            return
+
+    def run():
+        while True:
+            with _PRUNE_LOCK:
+                remaining = _PRUNE_DUE.get(catches_root, 0) - perf_counter()
+            if remaining > 0:
+                sleep(remaining)
+            with _PRUNE_LOCK:
+                target = _PRUNE_PENDING[catches_root]
+                _PRUNE_PENDING[catches_root] = None
+            try:
+                prune_catch_images(catches_root, target)
+            except OSError:
+                logging.warning("清理抓捕截图失败", exc_info=True)
+            with _PRUNE_LOCK:
+                _PRUNE_DUE[catches_root] = perf_counter() + 60
+                if _PRUNE_PENDING[catches_root] is None:
+                    del _PRUNE_PENDING[catches_root]
+                    return
+
+    Thread(target=run, daemon=True, name="清理抓捕截图").start()
+
+
 def prune_catch_images(catches_root, newest, limit=500):
+    catches_root, newest = catches_root.resolve(), newest.resolve()
     images = []
     for path in catches_root.glob("*/*.jpg"):
         try:
             images.append((path != newest, -path.stat().st_mtime_ns, path))
         except OSError:
             continue
-    for _, _, path in sorted(images)[limit:]:
+    for _, timestamp, path in sorted(images)[limit:]:
         try:
-            path.unlink(missing_ok=True)
+            if path.resolve().is_relative_to(catches_root) and path.stat().st_mtime_ns == -timestamp:
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
         except OSError:
             logging.warning("无法清理旧抓捕截图：%s", path)
 
@@ -164,12 +205,13 @@ class SweepTracker:
         self._last_fix = None
         self._last_version_mono = -math.inf
         self._pending_coverage = False
-        self._cleared_today = None
+        self._cleared_today = {}
 
     @classmethod
     def from_data(cls, raw, now=None, *, store=None):
         raw = _clean_sweep(raw)
-        tracker = cls(enabled=raw["enabled"], visible=raw["visible"], day=sweep_day_key(now),
+        day = max(raw["day"], store.data["explore_day"] if store is not None else "")
+        tracker = cls(enabled=raw["enabled"], visible=raw["visible"], day=day or sweep_day_key(now),
                       catches=raw["catches"], mount_radius=raw["mount_radius"],
                       foot_radius=raw["foot_radius"], store=store)
         tracker.ensure_fresh_day(now)
@@ -188,7 +230,8 @@ class SweepTracker:
         return self.grids[region]
 
     def ensure_fresh_day(self, now=None):
-        today = sweep_day_key(now)
+        last = max(self.day, self.store.data["explore_day"] if self.store is not None else "")
+        today = accepted_game_day(last, sweep_day_key(now))
         store_changed = self.store is not None and self.store.ensure_explore_day(today)
         if today == self.day and not store_changed:
             return False
@@ -196,7 +239,7 @@ class SweepTracker:
         if self.store is None:
             for grid in self.grids.values():
                 grid.reset()
-        self._cleared_today = None
+        self._cleared_today.clear()
         self._last_fix = None
         self._last_version_mono = -math.inf
         self._pending_coverage = False
@@ -235,7 +278,12 @@ class SweepTracker:
         grid = self.grid(region)
         point = x, y
         last = self._last_fix
-        previous = last[1] if last and last[0] == region and t - last[2] <= FIX_GAP_SECONDS else point
+        previous = point
+        if last and last[0] == region:
+            elapsed = t - last[2]
+            distance = math.dist(last[1], point) * METERS_PER_PIXEL[region]
+            if 0 <= elapsed <= FIX_GAP_SECONDS and distance <= MAX_SWEEP_SPEED * elapsed + SWEEP_FIX_TOLERANCE:
+                previous = last[1]
         radius = scan_radius(region, self.mount_radius if mounted else self.foot_radius)
         version = grid.version
         grid.mark_segment(previous, point, radius)
@@ -244,14 +292,14 @@ class SweepTracker:
         return self.flush_coverage(t) or reset
 
     def can_undo_clear(self, region):
-        return self._cleared_today is not None and self._cleared_today[0] == region
+        return (region, self.day) in self._cleared_today
 
     def clear(self, region):
         grid = self.grid(region)
         encoded = grid.export()
         if not encoded:
             return False
-        self._cleared_today = region, encoded
+        self._cleared_today[region, self.day] = encoded
         grid.reset()
         self._last_fix = None
         self.version += 1
@@ -260,8 +308,7 @@ class SweepTracker:
     def undo_clear(self, region):
         if not self.can_undo_clear(region):
             return False
-        self.grid(region).merge(self._cleared_today[1])
-        self._cleared_today = None
+        self.grid(region).merge(self._cleared_today.pop((region, self.day)))
         self.version += 1
         return True
 

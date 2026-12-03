@@ -57,7 +57,7 @@ def tile_paths(root, region):
     return [(x, y, path) for x, y, path, _ in _tile_entries(root, region)]
 
 
-def _tile_entries(root, region):
+def _tile_entries(root, region, failures=None):
     directory = root / "tiles" / region
     result = []
     try:
@@ -67,14 +67,21 @@ def _tile_entries(root, region):
     with entries:
         for entry in sorted(entries, key=lambda entry: entry.name):
             path = directory / entry.name
-            if path.suffix.lower() != ".png" or not entry.is_file():
+            if path.suffix.lower() != ".png":
                 continue
             try:
                 x, y = map(int, path.stem.split("_"))
             except ValueError:
                 continue
             if -16 <= x < 16 and -16 <= y < 16:
-                result.append((x, y, path, entry.stat()))
+                for attempt in range(2):
+                    try:
+                        if entry.is_file():
+                            result.append((x, y, path, entry.stat()))
+                        break
+                    except OSError:
+                        if attempt == 1 and failures is not None:
+                            failures.append(path)
     return result
 
 
@@ -146,14 +153,17 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
     cache = root / "cache"
     available = []
     for region in regions:
-        tiles = _tile_entries(root, region)
+        failures = []
+        tiles = _tile_entries(root, region, failures)
+        stamp = cache / f"{region}.json"
         if not tiles:
+            if failures:
+                stamp.unlink(missing_ok=True)
             continue
         signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in tiles]).encode("utf-8")
-        stamp = cache / f"{region}.json"
         current = _read_stamp(stamp)
         # 读不了标记文件但缓存图都在：先用现有缓存（下次启动再核对），别重建时又撞上同一个锁。
-        if ((current == signature or current is LOCKED)
+        if (not failures and (current == signature or current is LOCKED)
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
             if current is LOCKED:
                 logging.warning("地图缓存标记暂时读不了，先用现有缓存：%s", region)
@@ -169,10 +179,10 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
         stamp.unlink(missing_ok=True)
         canvas = np.zeros((SIZE, SIZE, 3), np.uint8)
         coverage = np.zeros((SIZE, SIZE), np.uint8)
-        complete = True
+        complete = not failures
         with ThreadPoolExecutor(max_workers=4) as pool:
             for batch in batched(tiles, 64):
-                images = pool.map(read_image, (path for _, _, path, _ in batch))
+                images = pool.map(read_build_tile, (path for _, _, path, _ in batch))
                 for (x, y, _, _), tile in zip(batch, images):
                     if tile is None or tile.shape != (256, 256, 3):
                         complete = False
@@ -195,6 +205,17 @@ def build_maps(root=ROOT / "maps", status=None, regions=None):
             atomic_write(stamp, signature)
         available.append(region)
     return available
+
+
+def read_build_tile(path):
+    for _ in range(2):
+        try:
+            tile = read_image(path)
+        except (OSError, cv2.error):
+            continue
+        if tile is not None and tile.shape == (256, 256, 3):
+            return tile
+    return None
 
 
 class MapData:

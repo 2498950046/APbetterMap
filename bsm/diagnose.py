@@ -89,14 +89,12 @@ def log_tail(path, home=None):
 def export(snapshot, *, directory=None, temp_directory=None, log_path=None, home=None):
     frame, _, visible, metadata = snapshot
     data = {key: metadata[key] for key in (
-        "client_size", "window_dpi", "dpi_awareness_result", "prior", "circle",
+        "client_size", "window_dpi", "monitor", "dpi_awareness_result", "prior", "circle",
         "circle_source", "prior_distance", "region_choice", "searched_scope",
-        "loaded_regions", "search_outcomes") if key in metadata}
+        "loaded_regions", "search_outcomes", "window_exe_stem") if key in metadata}
     if metadata.get("window_type") == "云游戏窗口":
-        data.update({key: metadata[key] for key in ("window_type", "viewport_rect",
-                                                   "window_class", "window_exe_stem") if key in metadata})
-        if "window_title" in metadata:
-            data["window_title"] = _LOG_LOCATION.sub(_redact_location, metadata["window_title"])
+        data.update({key: metadata[key] for key in ("window_type", "viewport_rect", "window_class")
+                     if key in metadata})
     data.update(version=VERSION, frozen=bool(getattr(sys, "frozen", False)),
                 windows_build=sys.getwindowsversion().build if sys.platform == "win32" else None,
                 minimap_visible=bool(visible), quadrant_stats=None, image_stats=None)

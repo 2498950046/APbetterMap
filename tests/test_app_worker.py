@@ -27,7 +27,8 @@ class WorkerTests(unittest.TestCase):
             sampler.return_value.sample.side_effect = IndexError("resize")
             worker.track(capture, Mock(levels={}), Mock())
         events = list(worker.drain())
-        self.assertEqual(sum(kind == "frame" for kind, _ in events), 5)
+        # 第 48 轮：帧事件只保留最新一个，界面卡顿时不会积压旧帧。
+        self.assertEqual(sum(kind == "frame" for kind, _ in events), 1)
         self.assertEqual(sampler.return_value.sample_auto.call_count, 3)
         self.assertEqual(sampler.return_value.sample.call_count, 3)
         self.assertEqual([msg for kind, msg in events if kind == "sampling_paused"],

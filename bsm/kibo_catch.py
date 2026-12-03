@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import logging
 import re
 from threading import Lock
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -31,9 +32,11 @@ class WinOcr:
         self._engine = None
         self._failed = False
         self._recognize_failures = 0
+        self._retry_at = 0
+        self.notice = None
 
     def _ensure_engine(self):
-        if self._failed:
+        if self._failed and monotonic() < self._retry_at:
             return None
         if self._engine is not None:
             return self._engine
@@ -47,23 +50,31 @@ class WinOcr:
 
             engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
             if engine is None:
-                raise RuntimeError("缺少简体中文识别语言")
+                self.disable("缺少中文 OCR 语言包")
+                return None
             self._bitmap = SoftwareBitmap, BitmapPixelFormat.BGRA8, BitmapAlphaMode.PREMULTIPLIED
             self._buffer = CryptographicBuffer
             self._engine = engine
+            self._failed = False
+            self._recognize_failures = 0
+            self.notice = None
             return engine
         except Exception:  # noqa: BLE001
-            self.disable()
+            self.disable("无法启动中文 OCR")
             return None
 
     def initialize(self):
         with self._lock:
             self._ensure_engine()
 
-    def disable(self):
-        if not self._failed:
-            self._failed = True
-            logging.warning("Windows 简体中文 OCR 不可用，已停用自动抓捕识别和自动标记完成")
+    def disable(self, reason="识别连续失败，稍后重试"):
+        notice = f"文字识别不可用：{reason}"
+        if notice != self.notice:
+            logging.warning("%s，已停用自动抓捕识别和自动标记完成，稍后重试", notice)
+        self.notice = notice
+        self._failed = True
+        self._engine = None
+        self._retry_at = monotonic() + 30
 
     @property
     def unavailable(self):
@@ -259,7 +270,9 @@ def analyze_catch_frame(frame_bgr, ocr_fn=None, *, enhance=None):
         return CatchFrame(False)
 
     if ocr_fn is None and _DEFAULT_OCR.unavailable:
-        return CatchFrame(False)
+        _DEFAULT_OCR.initialize()
+        if _DEFAULT_OCR.unavailable:
+            return CatchFrame(False)
     enhance = ocr_fn is None if enhance is None else enhance
     ocr = ocr_fn or default_ocr
     bot = frame_bgr[int(h * 0.76):int(h * 0.96), int(w * 0.20):int(w * 0.80)]

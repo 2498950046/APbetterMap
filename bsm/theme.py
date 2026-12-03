@@ -10,32 +10,50 @@ from tkinter import ttk
 
 PALETTES = {
     "dark": {
-        "PANEL": "#1B2331", "TEXT": "#E8ECF3", "MUTED": "#9AA8BC", "ACCENT": "#EBC57A",
+        "PANEL": "#1B2434", "TEXT": "#EBF0F7", "MUTED": "#A2B1C6", "ACCENT": "#EBC57A",
         "EXPLORED": "#FFD978", "SWEEP": "#65F0C3",
-        "FIELD": "#131A26", "BORDER": "#2C3849", "STATUS": "#151C28", "CANVAS": "#161D28",
-        "HOVER": "#243246", "SELECTED": "#2F4560", "SEGMENT_ON": "#3A3226", "ACCENT_TEXT": "#F5D08A",
-        "ON": "#367F70", "OFF": "#48566A", "KNOB": "#E8ECF3",
-        "ON_FILL": "#28574F", "ON_HOVER": "#346E62", "ON_TEXT": "#E8ECF3",
-        "PRIMARY_HOVER": "#F7D9A0", "PRIMARY_TEXT": "#1B1408",
-        "DANGER": "#43242A", "DANGER_HOVER": "#5A2A2E", "DANGER_TEXT": "#F4B4AE",
-        "THUMB": "#3B4859", "THUMB_ACTIVE": "#6A7C94", "HINT": "#6E7B8F", "OK_RING": "#2C5E4C",
-        "SCALE_BG": (17, 25, 37, 220), "SCALE_TEXT": "#EBEEF5",
-        "GROUPS": {"传送": "#80B9F1", "收集": "#EBC57A", "玩法": "#C1A7F8", "生物": "#F0A0C8",
-                   "首领": "#F39B91", "任务": "#D5BB9C", "我的": "#8DD6C8"},
+        "FIELD": "#151D2B", "BORDER": "#33435B", "STATUS": "#141B27", "CANVAS": "#111722",
+        "HOVER": "#253349", "SELECTED": "#2B4362", "SEGMENT_ON": "#393224", "ACCENT_TEXT": "#F6D794",
+        "ON": "#359982", "OFF": "#455469", "KNOB": "#F1F5FA",
+        "ON_FILL": "#235C50", "ON_HOVER": "#2C7062", "ON_TEXT": "#EFF5F3",
+        "PRIMARY_HOVER": "#F5D696", "PRIMARY_TEXT": "#1A1307",
+        "DANGER": "#4A2329", "DANGER_HOVER": "#612C34", "DANGER_TEXT": "#F6BEB8",
+        "THUMB": "#3E4D63", "THUMB_ACTIVE": "#6E829E", "HINT": "#A0AFC5", "OK_RING": "#265E4B",
+        "SCALE_BG": (17, 25, 37, 224), "SCALE_TEXT": "#EEF2F8",
+        "GROUPS": {"传送": "#7EBDF7", "收集": "#EBC67A", "玩法": "#C4ACFA", "生物": "#F2A2CA",
+                   "首领": "#F59D93", "任务": "#DBC09E", "我的": "#7CD9C9"},
+        "CARD_ELEVATED": "#202B3D",
+        "PRESSED": "#1D283A",
+        "DISABLED_BG": "#192230",
+        "DISABLED_TEXT": "#606F85",
+        "STATUS_OK": "#5FD39E",
+        "STATUS_WAIT": "#EBC57A",
+        "STATUS_OFF": "#7F8CA0",
+        "TRAIL": ("#528476", "#58A692", "#5CC1A4", "#62D9B3", "#65F0C3"),
+        "TRAIL_UNDER": "#17372F",
     },
     "light": {
-        "PANEL": "#F3F5F9", "TEXT": "#1D2533", "MUTED": "#5B687C", "ACCENT": "#C08A2B",
-        "EXPLORED": "#FFC94D", "SWEEP": "#108A60",
-        "FIELD": "#FFFFFF", "BORDER": "#D3DAE4", "STATUS": "#E9EDF3", "CANVAS": "#E4E9EF",
-        "HOVER": "#EDF2F8", "SELECTED": "#D8E5F4", "SEGMENT_ON": "#F7E9CC", "ACCENT_TEXT": "#7A520E",
-        "ON": "#3F9E86", "OFF": "#C4CDD9", "KNOB": "#FFFFFF",
-        "ON_FILL": "#3F9E86", "ON_HOVER": "#4FAE95", "ON_TEXT": "#FFFFFF",
-        "PRIMARY_HOVER": "#D29C3C", "PRIMARY_TEXT": "#FFFFFF",
-        "DANGER": "#FBE4E4", "DANGER_HOVER": "#F6D0D0", "DANGER_TEXT": "#B4312C",
-        "THUMB": "#C5CEDA", "THUMB_ACTIVE": "#93A1B5", "HINT": "#98A3B3", "OK_RING": "#BFE6D6",
-        "SCALE_BG": (255, 255, 255, 228), "SCALE_TEXT": "#1D2533",
-        "GROUPS": {"传送": "#2F6FB0", "收集": "#A57414", "玩法": "#6C4BC2", "生物": "#B23F78",
-                   "首领": "#C0392B", "任务": "#8A6A45", "我的": "#23877A"},
+        "PANEL": "#F4F6FA", "TEXT": "#182230", "MUTED": "#4D5B70", "ACCENT": "#92600E",
+        "EXPLORED": "#F5BA33", "SWEEP": "#0E7D57",
+        "FIELD": "#FFFFFF", "BORDER": "#C5D0DF", "STATUS": "#EAEFF6", "CANVAS": "#DFE5EE",
+        "HOVER": "#EAF0F8", "SELECTED": "#D6E4F5", "SEGMENT_ON": "#F5E5C3", "ACCENT_TEXT": "#6E4808",
+        "ON": "#268C74", "OFF": "#B6C2D2", "KNOB": "#FFFFFF",
+        "ON_FILL": "#1E7A65", "ON_HOVER": "#176352", "ON_TEXT": "#FFFFFF",
+        "PRIMARY_HOVER": "#7C500B", "PRIMARY_TEXT": "#FFFFFF",
+        "DANGER": "#FBE5E5", "DANGER_HOVER": "#F5CECE", "DANGER_TEXT": "#A62622",
+        "THUMB": "#BCC7D6", "THUMB_ACTIVE": "#8999AF", "HINT": "#536176", "OK_RING": "#B7E4D3",
+        "SCALE_BG": (255, 255, 255, 232), "SCALE_TEXT": "#182230",
+        "GROUPS": {"传送": "#205E9E", "收集": "#795008", "玩法": "#5E3DB5", "生物": "#9E3068",
+                   "首领": "#B02E23", "任务": "#735430", "我的": "#126455"},
+        "CARD_ELEVATED": "#FEFFFF",
+        "PRESSED": "#DCE5F2",
+        "DISABLED_BG": "#ECEFF4",
+        "DISABLED_TEXT": "#94A0B2",
+        "STATUS_OK": "#198754",
+        "STATUS_WAIT": "#A66C09",
+        "STATUS_OFF": "#6C7A8E",
+        "TRAIL": ("#648B79", "#4C876E", "#378365", "#25805E", "#0E7D57"),
+        "TRAIL_UNDER": "#17372F",
     },
 }
 
@@ -119,6 +137,13 @@ def apply_theme(root):
     style.configure("Title.TLabel", foreground=C.TEXT, font=("Microsoft YaHei UI", 10, "bold"))
     style.configure("Status.TLabel", background=C.STATUS, foreground=C.MUTED, font=("Microsoft YaHei UI", 9))
     style.configure("Card.TLabel", background=C.FIELD)
+    style.configure("Elevated.TLabel", background=C.CARD_ELEVATED)
+    style.configure("Thin.Vertical.TScrollbar", width=8, arrowsize=0, background=C.THUMB,
+                    troughcolor=C.FIELD, bordercolor=C.FIELD, lightcolor=C.THUMB, darkcolor=C.THUMB)
+    style.layout("Thin.Vertical.TScrollbar", [
+        ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    style.map("Thin.Vertical.TScrollbar", background=[("active", C.THUMB_ACTIVE)])
     style.configure("TProgressbar", background=C.ACCENT, troughcolor=C.FIELD, bordercolor=C.BORDER,
                     lightcolor=C.ACCENT, darkcolor=C.ACCENT)
     style.map("TButton", background=[("active", C.HOVER)])

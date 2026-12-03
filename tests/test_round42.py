@@ -102,7 +102,7 @@ class WindowPickerTests(unittest.TestCase):
             scan.return_value = ([], [])
             window.refresh_game_window_choices()
             root.update_idletasks()
-            self.assertIn("没有找到游戏窗口，请先打开游戏，再点「刷新」", labels())
+            self.assertIn("未检测到游戏窗口，打开游戏后点「刷新」", labels())
             self.assertEqual(window.close_game_window_card(), "break")
             self.assertIsNone(window.game_window_card)
 
@@ -180,7 +180,7 @@ class CloudCalibrationTests(unittest.TestCase):
             self.assertEqual(data["viewport_rect"], [0, 0, 1280, 720])
             self.assertEqual(data["window_class"], PREFERENCE["class"])
             self.assertEqual(data["window_exe_stem"], "chrome")
-            self.assertEqual(data["window_title"], PREFERENCE["title"])
+            self.assertNotIn("window_title", data)  # 第 48 轮：诊断不再包含窗口标题
 
 
 class CloudPageTitleTests(unittest.TestCase):

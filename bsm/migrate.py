@@ -1,11 +1,14 @@
 """Read-only discovery and loading of progress from previous installations."""
 import ctypes
 from dataclasses import dataclass
+from io import BytesIO
 import os
 from pathlib import Path
 import stat
 from time import monotonic
 from uuid import UUID
+
+from PIL import Image
 
 from . import config
 from .explore import ExploreGrid
@@ -80,15 +83,18 @@ def _read_progress(folder, deadline=float("inf")):
     else:
         return None
     explored_dir = data_dir / "explored"
-    explored = {}
-    if _plain_stat(explored_dir, stat.S_ISDIR):
+    explored = data["explored"]
+    if not data["explore_day"] and _plain_stat(explored_dir, stat.S_ISDIR):
         for region in REGIONS:
             if monotonic() >= deadline:
                 break
             path = explored_dir / f"{region}.png"
-            if (info := _plain_stat(path, stat.S_ISREG)) and (encoded := ExploreGrid(path).export()):
-                explored[region] = encoded
-                mtime = max(mtime, info.st_mtime)
+            if info := _plain_stat(path, stat.S_ISREG):
+                grid = ExploreGrid(path)
+                grid.merge(explored.get(region))
+                if encoded := grid.export():
+                    explored[region] = encoded
+                    mtime = max(mtime, info.st_mtime)
     counts = [sum(map(len, data[key].values())) for key in PROGRESS_KEYS] + [len(explored)]
     catches = len(data["sweep"]["catches"])
     if any(counts) or catches:
@@ -169,6 +175,36 @@ def load_previous(candidate):
         raise ValueError("旧版本进度已不可用")
     path = folder / "config.json"
     return result[1], config.read_settings(path) if _plain_stat(path, stat.S_ISREG) else {}
+
+
+def copy_catch_image(relative, source_root, target_root):
+    from .sweep import catch_image_path
+
+    try:
+        source = catch_image_path(relative, source_root)
+        target = catch_image_path(relative, target_root)
+        if (source is None or target is None
+                or source != source_root.resolve() / relative
+                or target != target_root.resolve() / relative
+                or not _plain_stat(source, stat.S_ISREG)):
+            return ""
+        payload = source.read_bytes()
+        with Image.open(BytesIO(payload)) as image:
+            if image.format != "JPEG":
+                return ""
+            image.load()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        output = target.open("xb")
+        try:
+            with output:
+                output.write(payload)
+                output.flush()
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        return relative
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return ""
 
 
 def should_discover(store, settings):

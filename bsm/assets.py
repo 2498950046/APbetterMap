@@ -234,7 +234,8 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
     if region_needed and not stop_event.is_set():
         try:
             new_files += _fetch(region_path, f"{POI_BASE}/js/{REGION_FILENAME}", False, stop_event)
-        except Exception:
+        except Exception as error:
+            failed.append(error)
             logging.warning("区域边界素材下载失败", exc_info=True)
         report("区域边界 · 星原档案室")
     if failed:

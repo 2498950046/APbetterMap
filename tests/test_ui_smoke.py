@@ -1,5 +1,6 @@
 """Exercise the real Tk window without showing it or starting external services."""
 from contextlib import ExitStack
+import _tkinter
 from pathlib import Path
 from queue import SimpleQueue
 import re
@@ -130,7 +131,7 @@ class UISmokeTests(unittest.TestCase):
         window = self.win
         window.set_region(REGION)
         window.show_tab("sweep")
-        controls = ("扫图", "显示已扫区域", "清空今日", "刷新范围")
+        controls = ("扫图", "已扫覆盖", "清空今日", "刷新区")
         self.assertTrue(all(self.pills(window.sweep_tab, label) for label in controls))
         self.assertFalse(any(self.pills(window.layers, label) for label in
                              (*controls, "暂停扫图", "扫描半径", "清空本图扫图记录")))
@@ -148,7 +149,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertIsNone(window.explore_view(REGION)[1])
         self.assertIsNone(window.overlay.coverage(REGION)[1])
         window.toggle_sweep_visibility()
-        self.assertIn("每天 04:00（北京时间）清空", window.sweep_info.cget("text"))
+        self.assertIn("北京时间 04:00 重置", window.sweep_info.cget("text"))
         with patch.object(ui.messagebox, "askyesno", return_value=False):
             self.click(window.sweep_tab, "清空今日")
         self.assertTrue(window.sweep.grid(REGION).cells.any())
@@ -167,6 +168,19 @@ class UISmokeTests(unittest.TestCase):
                                            record["id"], record["region"], root=window.catch_root)
         # Move to the same region as the record to keep locator selection unchanged.
         window.open_catch_viewer()
+        # 第 48 轮：截图在后台解码，等预览事件回来再检查
+        import time
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                kind, payload = window.worker.events.get_nowait()
+            except Exception:
+                self.assertLess(time.monotonic(), deadline, "截图预览没有返回")
+                time.sleep(.02)
+                continue
+            if kind == "catch_preview":
+                window.finish_catch_preview(*payload)
+                break
         self.assertIsNotNone(window.catch_photo)
         self.assertEqual(window.catch_viewer.winfo_toplevel(), self.root)
         window.jump_to_catch()
@@ -197,8 +211,14 @@ class UISmokeTests(unittest.TestCase):
         self.press(controls[index])
 
     def press(self, pill):
-        self.dispatch(pill, "<Button-1>", x=5, y=5)
+        self.dispatch(pill, "<ButtonPress-1>")
+        self.dispatch(pill, "<ButtonRelease-1>")
         self.check_callbacks()
+
+    def flush_geometry(self):
+        events = _tkinter.WINDOW_EVENTS | _tkinter.IDLE_EVENTS | _tkinter.DONT_WAIT
+        while self.root.tk.dooneevent(events):
+            pass
 
     def dispatch(self, widget, sequence, *, x=0, y=0, keysym="??", keycode=0, state=0,
                  tag=None, target=None, width=0):
@@ -217,7 +237,9 @@ class UISmokeTests(unittest.TestCase):
     def select(self, segmented, value):
         index = next(i for i, (key, _) in enumerate(segmented.options) if key == value)
         left, right = segmented.slots()[index]
-        self.dispatch(segmented, "<Button-1>", x=int((left + right) / 2), y=5)
+        x = int((left + right) / 2)
+        self.dispatch(segmented, "<ButtonPress-1>", x=x)
+        self.dispatch(segmented, "<ButtonRelease-1>", x=x)
         self.assertEqual(segmented.value, value)
 
     def emit(self, *events):
@@ -240,7 +262,7 @@ class UISmokeTests(unittest.TestCase):
         self.emit(("frame", (self.win.generation, FIX, "已定位", 4, 5, 90)))
         self.assertEqual(self.win.fix, FIX)
 
-    def test_auto_done_event_and_marker_toggle(self):
+    def test_auto_done_event_and_layer_toggle(self):
         window = self.win
         self.locate()
         chest = Point("auto-chest", "测试宝箱", "宝箱", FIX.x, FIX.y)
@@ -257,7 +279,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(window.done, {book.id})
         self.emit(("auto_done", (window.generation, FIX, "astraxiom", perf_counter())))
         self.assertEqual(window.done, {book.id, astraxiom.id})
-        window.show_tab("markers")
+        window.show_tab("layers")
         window.auto_done_buttons[0].command()
         self.assertFalse(self.worker.auto_done_options[0])
         self.emit(("auto_done", (window.generation, FIX, "reading", perf_counter())))
@@ -267,7 +289,7 @@ class UISmokeTests(unittest.TestCase):
         w = self.win
         top = w.sidebar_button.master
         toolbar = (w.sidebar_button, w.region_picker, w.follow_button,
-                   self.pills(top, "⌖ 回到当前位置")[0].master, w.overlay_button.master,
+                   self.pills(top, "+")[0].master, w.overlay_button.master,
                    w.lan_button.master, w.chip)
         for width in (480, 1176):
             self.root.geometry(f"{width}x650-30+80")
@@ -284,9 +306,10 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(w.sidebar.winfo_manager())
         self.press(w.sidebar_button)
         self.assertEqual(w.sidebar.winfo_manager(), "pack")
+        w.follow = False
+        w.update_follow()
+        self.assertEqual(w.follow_button.label, "⌖ 回到角色")
         self.press(w.follow_button)
-        self.assertFalse(w.follow)
-        self.click(top, "⌖ 回到当前位置")
         self.assertTrue(w.follow)
         zoom = w.view_zoom()
         self.click(top, "+")
@@ -347,11 +370,11 @@ class UISmokeTests(unittest.TestCase):
             self.assertEqual(done_first.label, done_second.label)
         self.press(w.theme_button)
         self.assertEqual(C.name, "light")
-        self.assertEqual(quick.cget("bg"), C.PANEL)
-        self.assertEqual(second.cget("bg"), C.PANEL)
+        self.assertEqual(quick.cget("bg"), C.CARD_ELEVATED)
+        self.assertEqual(second.cget("bg"), C.CARD_ELEVATED)
         self.assertEqual(quick.winfo_manager(), "place")
         self.press(w.theme_button)
-        self.assertEqual((C.name, quick.cget("bg")), ("dark", C.PANEL))
+        self.assertEqual((C.name, quick.cget("bg")), ("dark", C.CARD_ELEVATED))
         self.press(w.overlay_button)
         self.assertFalse(quick.winfo_manager())
         self.press(first)
@@ -361,7 +384,7 @@ class UISmokeTests(unittest.TestCase):
         self.click(card, "关闭")
         self.assertFalse(card.winfo_manager())
         self.click(top, "⌨")
-        self.click(quick, "关闭")
+        self.click(quick, "✕")
         self.assertFalse(quick.winfo_manager())
 
         tip = self.pills(top, "💾")[0]
@@ -391,6 +414,7 @@ class UISmokeTests(unittest.TestCase):
         w.store.data["filters"].update({"采集物": False, POINT.category: True})
         self.select(w.tab_bar, "search")
         w.query.set("星辉矿")
+        w.refresh_search()
         visible = lambda zoom: w.visible_pins(REGION, (POINT.x, POINT.y), zoom, 400, 400, POINT)[0]
         self.assertEqual(visible(1), [POINT])
         w.dirty_layers = False
@@ -398,14 +422,16 @@ class UISmokeTests(unittest.TestCase):
         self.assertTrue(w.dirty_layers)
         self.assertEqual(visible(1), [ore])
         self.assertEqual(visible(.2), [ore])  # 搜索筛选缩小时仍显示
-        self.assertEqual(w.search_feedback.get(), "已筛选：星辉矿 · 1 个")
+        self.assertEqual(w.search_count.cget("text"), "共 1 项")
         self.press(w.search_map_filter)
         self.assertEqual(visible(1), [POINT])
         self.press(w.search_map_filter)
         w.query.set("")
+        w.refresh_search()
         self.assertEqual(visible(1), [POINT])
         self.assertFalse(w.search_map_only)
-        self.assertFalse(w.search_map_filter.winfo_manager())
+        self.assertEqual(w.search_map_filter.winfo_manager(), "pack")
+        self.assertFalse(w.search_map_filter.enabled)
 
     def test_sidebar_completion(self):
         w = self.win
@@ -426,13 +452,13 @@ class UISmokeTests(unittest.TestCase):
             w.rebuild_filters()
             w.filters.selected = index
             w.filters.activate()
-        w.filters.selected = 0
-        w.filters.activate()
+        self.press(w.hide_done_button)
         self.assertTrue(w.hide_done.get())
-        w.filters.activate()
+        self.press(w.hide_done_button)
         self.assertFalse(w.hide_done.get())
         self.select(w.tab_bar, "search")
         w.search_entry.insert(0, POINT.name[:2])
+        w.refresh_search()  # 第 48 轮：输入防抖 150 ms，测试里直接刷新
         self.assertEqual(w.search_list.points, [POINT])
         self.dispatch(w.search_entry, "<Return>")
         self.assertEqual(w.selected, POINT)
@@ -479,6 +505,10 @@ class UISmokeTests(unittest.TestCase):
     def test_drawing_route_limit_and_map_tooltip(self):
         w = self.win
         c = w.canvas
+        self.root.after_cancel(w.poll_timer)
+        self.root.geometry("1100x760+4000+0")
+        self.root.deiconify()
+        self.flush_geometry()
         self.locate()
         start = SimpleNamespace(x=12, y=40)
         finish = SimpleNamespace(x=65, y=40)
@@ -549,7 +579,7 @@ class UISmokeTests(unittest.TestCase):
             self.click(card, "⇧ 导入进度文件")
         self.assertIn("已导入进度", w.status.get())
         self.click(top, "💾")
-        self.click(card, "关闭")
+        self.click(card, "✕")
         self.assertFalse(card.winfo_manager())
 
         old = self.temp / "installs" / "old"
@@ -568,12 +598,12 @@ class UISmokeTests(unittest.TestCase):
             self.assertEqual(w.migration_card.winfo_manager(), "place")
             for _ in range(2):
                 self.press(w.theme_button)
-                self.assertEqual(w.migration_card.cget("bg"), C.PANEL)
+                self.assertEqual(w.migration_card.cget("bg"), C.CARD_ELEVATED)
             self.click(w.migration_card, action)
             self.assertIsNone(w.migration_card)
             self.assertTrue(config.load()["migration_handled"])
         self.assertIn("old-point", w.store.done(REGION))
-        self.assertEqual(w.sweep_radii["mount_radius"].cget("text"), "140 米")
+        self.assertEqual(w.sweep_radii["mount_radius"].cget("text"), "骑乘 140米")
         self.assertEqual(C.name, "light")
         self.emit(("loading", "正在准备地图"))
         self.assertEqual(w.loading_card.winfo_manager(), "place")

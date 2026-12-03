@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from queue import Queue
 import unittest
 from unittest.mock import Mock, patch
 
@@ -280,11 +281,14 @@ class Round28Tests(unittest.TestCase):
             with self.assertRaises(OSError):
                 export((frame, True, True, {}))
         window = MapWindow.__new__(MapWindow)
-        window.worker = Mock(diagnostic_snapshot=(frame, True, True, {}))
+        window.worker = Mock(diagnostic_snapshot=(frame, True, True, {}), events=Queue())
         window.tracking_notice = Mock()
         with (patch("bsm.diagnose.export", side_effect=RuntimeError("unexpected")),
               self.assertLogs(level="ERROR")):
-            window.save_diagnostic()
+            window.save_diagnostic()  # 第 48 轮：在后台线程写，结果通过事件回到界面
+            kind, payload = window.worker.events.get(timeout=10)
+        self.assertEqual(kind, "diagnostic_saved")
+        window.finish_diagnostic(*payload)
         window.tracking_notice.assert_called_once_with("保存诊断失败，请查看日志")
 
     def test_partial_assets_reload_and_report_count(self):

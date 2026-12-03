@@ -1,5 +1,6 @@
 """本地用户数据：原子保存、自动备份、损坏恢复、字段校验，以及进度导出 / 导入。"""
-from datetime import datetime, timedelta, timezone
+from copy import copy, deepcopy
+from datetime import date, datetime, timedelta, timezone
 import base64
 import binascii
 import json
@@ -10,6 +11,7 @@ import re
 from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
+from time import sleep
 from urllib.parse import urlsplit
 import uuid
 import zlib
@@ -405,6 +407,16 @@ def merge_route_strokes(current, incoming):
     return added, full, duplicates
 
 
+def _valid_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _clean_sweep(raw):
     result = sweep_defaults()
     if not isinstance(raw, dict):
@@ -415,7 +427,7 @@ def _clean_sweep(raw):
     for key in ("mount_radius", "foot_radius"):
         result[key] = clamp_sweep_radius(raw.get(key), result[key])
     day = raw.get("day")
-    if isinstance(day, str) and (re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or day == ""):
+    if _valid_day(day):
         result["day"] = day
     catches = raw.get("catches")
     if isinstance(catches, list):
@@ -470,6 +482,7 @@ def sanitize(raw):
     data = defaults()
     if not isinstance(raw, dict):
         return data
+    raw = _safe_text(raw)
     window = raw.get("game_window")
     if isinstance(window, dict):
         stem, kind, title = (window.get(key) for key in ("exe_stem", "class", "title"))
@@ -487,7 +500,7 @@ def sanitize(raw):
     if sweep["mount_radius"] == DEFAULT_MOUNT_RADIUS and old_radius != DEFAULT_SCAN_METERS:
         sweep["mount_radius"] = old_radius
     day = raw.get("explore_day")
-    if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+    if _valid_day(day):
         data["explore_day"] = day
     explored = raw.get("explored")
     if isinstance(explored, dict):
@@ -549,6 +562,16 @@ def sanitize(raw):
     return data
 
 
+def _safe_text(value):
+    if isinstance(value, str):
+        return SURROGATE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [_safe_text(item) for item in value]
+    if isinstance(value, dict):
+        return {_safe_text(key): _safe_text(item) for key, item in value.items()}
+    return value
+
+
 def _read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
@@ -560,6 +583,48 @@ def _read_profile(path):
     return raw
 
 
+def _read_primary(path):
+    for attempt in range(3):
+        try:
+            return _read_profile(path)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == 2:
+                raise
+            sleep(.05 * 2**attempt)
+
+
+def _write_json(path, data):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(data, output, ensure_ascii=False, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        fsutil.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            fsutil.discard(temporary)
+
+
+MAX_FUTURE_DAYS = 1
+
+
+def accepted_game_day(last, clock):
+    """游戏日只向前走：时钟往回拨一天以内保留当前日；记录的日子比时钟超前一天以上，
+    说明之前时钟错了、现在改回来了，按时钟算（否则每日刷新会一直卡住）。"""
+    if not last or clock >= last:
+        return clock
+    try:
+        ahead = (date.fromisoformat(last) - date.fromisoformat(clock)).days
+    except ValueError:
+        return clock
+    return clock if ahead > MAX_FUTURE_DAYS else last
+
+
 class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
         self.path = Path(path)
@@ -567,14 +632,19 @@ class UserStore:
         self.notice = ""  # 启动时若发生过恢复，这里给界面一句中文提示
         self.data = defaults()
         self.explored = {}
+        self.primary_unread = False
+        self.import_routes_full = False
         broken = None
         try:
-            self.data = sanitize(_read_profile(self.path))
+            self._load_data(_read_primary(self.path))
             return
         except FileNotFoundError:
             if not self.backup.is_file():
                 return
-        except (OSError, ValueError, RecursionError) as error:
+        except OSError as error:
+            self.primary_unread = True
+            logging.warning("无法读取存档：%s", error)
+        except (ValueError, RecursionError) as error:
             logging.warning("用户数据读取失败：%s", error)
             broken = self.path.with_name(f"{self.path.name}.broken-{_stamp()}")
             try:
@@ -583,17 +653,25 @@ class UserStore:
                 broken = self.path
         detail = f"（坏文件：{broken.name}）" if broken else ""
         try:
-            self.data = sanitize(_read_profile(self.backup))
+            self._load_data(_read_profile(self.backup))
         except (OSError, ValueError, RecursionError):
             self.notice = f"没有可用备份，已重新开始{detail}"
         else:
-            self.notice = f"存档已从备份恢复{detail}"
-            try:
-                self._write_primary()
-            except (OSError, ValueError):
-                logging.exception("恢复的存档写入失败")
-                self.notice += "，写回失败"
+            self.notice = f"存档已从备份恢复{detail} {self.notice}".rstrip()
+            if not self.primary_unread:
+                try:
+                    self._write_primary()
+                except (OSError, ValueError):
+                    logging.exception("恢复的存档写入失败")
+                    self.notice += "，写回失败"
+        if self.primary_unread:
+            self.notice = "无法读取原存档，已暂停保存。请解除文件占用后重启软件。"
         logging.warning(self.notice)
+
+    def _load_data(self, raw):
+        self.data = sanitize(raw)
+        if any(len(strokes) > MAX_STROKES for strokes in self.data["drawings"].values()):
+            self.notice = f"部分地图的旧路线超过 {MAX_STROKES} 条，删除部分路线后可继续添加"
 
     def explore_grid(self, region):
         if region not in self.explored:
@@ -603,7 +681,8 @@ class UserStore:
 
     def ensure_explore_day(self, today):
         day = self.data["explore_day"]
-        if day == today:
+        today = accepted_game_day(day, today)
+        if day and day == today:
             return False
         if not day:
             # Import existing PNGs once. The dated profile becomes authoritative.
@@ -618,16 +697,18 @@ class UserStore:
         return True
 
     def snapshot_explored(self):
+        explored = self.data["explored"].copy()
         for region, grid in self.explored.items():
             if grid.save_due is not None:
                 encoded = grid.export()
                 if encoded:
-                    self.data["explored"][region] = encoded
+                    explored[region] = encoded
                 else:
-                    self.data["explored"].pop(region, None)
-        return self.data["explored"]
+                    explored.pop(region, None)
+        return explored
 
     def save(self):
+        self._check_writable()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # 先把上一份完好的存档留作备份，再原子替换。
         if self.path.exists():
@@ -641,24 +722,20 @@ class UserStore:
                 pass
             finally:
                 fsutil.discard(staging)
-        self.snapshot_explored()
-        self._write_primary()
+        explored = self.snapshot_explored()
+        self._write_primary(dict(self.data, explored=explored))
+        self.data["explored"] = explored
         for grid in self.explored.values():
             grid.save_due = None
 
-    def _write_primary(self):
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                             delete=False) as output:
-                temporary = Path(output.name)
-                json.dump(self.data, output, ensure_ascii=False, indent=2)
-                output.flush()
-                os.fsync(output.fileno())
-            fsutil.replace(temporary, self.path)
-        finally:
-            if temporary is not None:
-                fsutil.discard(temporary)
+    def _check_writable(self):
+        # A retry in this session still holds fallback data. Restart to read the primary.
+        if self.primary_unread:
+            raise PermissionError(self.notice)
+
+    def _write_primary(self, data=None):
+        self._check_writable()
+        _write_json(self.path, self.data if data is None else data)
 
     def done(self, region):
         return set(self.data["done"].get(region, ()))
@@ -706,6 +783,9 @@ class UserStore:
 
     # —— 进度导出 / 导入 ——
     def export_to(self, path):
+        path = Path(path)
+        if path.resolve() == self.path.resolve():
+            raise ValueError("不能将进度导出到当前存档文件")
         from .sweep import sweep_day_key
         self.ensure_explore_day(sweep_day_key())
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
@@ -714,32 +794,69 @@ class UserStore:
                    "drawings": self.data["drawings"],
                    "explore_day": self.data["explore_day"], "explored": self.snapshot_explored(),
                    "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]}}
-        Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_json(path, payload)
         return sum(map(len, self.data["done"].values())), sum(map(len, self.data["markers"].values()))
 
-    def import_from(self, path):
+    def import_from(self, path, *, current_sweep=None):
         """合并导入：完成记录取并集，自定义标记按 id 去重（已有的保留）。导入前先另存一份当前存档。"""
         try:
             raw = _read_json(path)
         except RecursionError as error:  # 层层嵌套的坏文件
             raise ValueError("进度文件格式不正确") from error
-        return self.import_data(raw)
+        return self.import_data(raw, current_sweep=current_sweep)
 
     def has_progress(self):
         return (bool(self.data["sweep"]["catches"] or self.data["explored"])
                 or any(grid.cells.any() for grid in self.explored.values())
                 or any(any(self.data[key].values()) for key in PROGRESS_KEYS))
 
-    def import_data(self, raw, *, adopt_settings=False):
+    def import_data(self, raw, *, adopt_settings=False, current_sweep=None, migration_root=None):
         if not isinstance(raw, dict) or raw.get("kind") not in (EXPORT_KIND, None):
             raise ValueError("不是本软件导出的进度文件")
+        self._check_writable()
+        try:
+            incoming = sanitize(raw)
+        except RecursionError as error:
+            raise ValueError("进度文件格式不正确") from error
+        before = dict(self.data, explored=self.snapshot_explored())
+        if current_sweep is not None:
+            before["sweep"] = _safe_text(current_sweep)
+        staged = copy(self)
+        staged.data = deepcopy(before)
+        staged.explored = {}
+        if self.path.exists() or self.has_progress() or before["sweep"]["catches"]:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            backup = self.path.with_name(f"{self.path.name}.before-import-{_stamp()}-{uuid.uuid4().hex[:8]}")
+            _write_json(backup, before)
+        copied_images = []
+        try:
+            result = staged._merge_import(raw, incoming, adopt_settings, migration_root, copied_images)
+            staged.save()
+        except Exception:
+            for image in copied_images:
+                fsutil.discard(self.path.parent.parent / image)
+            raise
+        overlay = self.data["overlay"]
+        overlay.update(staged.data["overlay"])
+        staged.data["overlay"] = overlay
+        self.data.update(staged.data)
+        self.explored.clear()
+        self.explored.update(staged.explored)
+        self.import_routes_full = staged.import_routes_full
+        return result
+
+    def _merge_import(self, raw, incoming, adopt_settings, migration_root, copied_images):
         from .sweep import sweep_day_key
-        incoming = sanitize(raw)
         today = sweep_day_key()
+        migrating = adopt_settings or migration_root is not None
+        had_progress = self.has_progress()
+        accepted_day = self.data["explore_day"]
         self.ensure_explore_day(today)
-        adopt_settings = adopt_settings and not self.has_progress()
-        if self.path.exists():
-            shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.before-import-{_stamp()}"))
+        adopt_settings = adopt_settings and not had_progress and not self.has_progress()
+        day = incoming["explore_day"]
+        if (migrating and day and day >= accepted_day and incoming["explored"]
+                and not self.data["explored"] and not any(grid.cells.any() for grid in self.explored.values())):
+            self.data["explore_day"] = day
         new_done = new_markers = 0
         self.import_routes_full = False
         if adopt_settings:
@@ -750,8 +867,6 @@ class UserStore:
                     self.data[key].update(incoming[key])
                 else:
                     self.data[key] = incoming[key]
-        elif isinstance(raw.get("auto_done"), bool):
-            self.data["auto_done"] = incoming["auto_done"]
         for region, ids in incoming["done"].items():
             current = self.done(region)
             added = set(ids) - current
@@ -781,10 +896,17 @@ class UserStore:
             for key in ("enabled", "visible", "mount_radius", "foot_radius"):
                 sweep[key] = incoming["sweep"][key]
         ids = {entry["id"] for entry in sweep["catches"]}
-        sweep["catches"].extend(dict(entry, image="") for entry in incoming["sweep"]["catches"]
-                                if entry["id"] not in ids)
-        if incoming["explore_day"] in ("", today):
+        for entry in incoming["sweep"]["catches"]:
+            if entry["id"] in ids:
+                continue
+            image = ""
+            if migration_root is not None:
+                from .migrate import copy_catch_image
+                image = copy_catch_image(entry["image"], migration_root, self.path.parent.parent)
+                if image:
+                    copied_images.append(image)
+            sweep["catches"].append(dict(entry, image=image))
+        if day in ("", self.data["explore_day"]):
             for region, encoded in incoming["explored"].items():
                 self.explore_grid(region).merge(encoded)
-        self.save()
         return new_done, new_markers

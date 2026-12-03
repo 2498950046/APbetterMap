@@ -35,29 +35,33 @@ header, section, #offline { background:var(--panel); border:1px solid var(--bord
   border-radius:16px; box-shadow:0 5px 20px var(--shadow) }
 header { position:fixed; top:max(10px,env(safe-area-inset-top));
   left:max(10px,env(safe-area-inset-left)); right:max(10px,env(safe-area-inset-right));
-  display:flex; align-items:center; gap:4px; padding:6px; touch-action:none }
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:6px; touch-action:none }
 header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 header button { flex-shrink:0; padding:0 6px }
 #status { flex:1; min-width:calc(4em + 26px); color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis;
   white-space:nowrap; background:var(--field); border-radius:20px; padding:5px 7px }
 #status::before { content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
   border-radius:50%; background:#7b8799 }
-@media (max-width:380px) {
-  header { gap:2px }
+@media (max-width:360px) {
+  header { flex-wrap:wrap; gap:2px }
+  header strong { flex:0 0 50% }
+  #status { flex:1 0 45%; min-width:0 }
   header button { padding:0 4px }
 }
 #status[data-level=ok]::before { background:#65d5a1 }
 #status[data-level=wait]::before { background:#ebc57a }
-button { min-height:42px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
+button { min-width:44px; min-height:44px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
   background:var(--field); color:var(--text); font:inherit; cursor:pointer; touch-action:manipulation }
 button[aria-pressed=true], #done { color:var(--accent); font-weight:650 }
 button:disabled { opacity:.65; cursor:wait }
 #offline { position:fixed; top:var(--header-end,70px);
-  left:50%; transform:translateX(-50%); padding:8px 14px; width:max-content;
-  max-width:calc(100% - 32px); text-align:center }
-section { position:fixed; bottom:calc(var(--viewport-bottom,0px) + max(10px,env(safe-area-inset-bottom))); left:50%;
-  transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px;
+  left:max(12px,env(safe-area-inset-left)); right:max(12px,env(safe-area-inset-right));
+  margin-inline:auto; padding:8px 14px; width:fit-content; text-align:center }
+section { position:fixed; bottom:calc(var(--viewport-bottom,0px) + max(10px,env(safe-area-inset-bottom)));
+  left:max(12px,env(safe-area-inset-left)); right:max(12px,env(safe-area-inset-right));
+  margin-inline:auto; width:auto; max-width:440px; padding:12px;
   overflow:auto; overscroll-behavior:contain; touch-action:pan-y }
+#mapNotices { flex:0 0 100%; color:var(--muted); font-size:12px }
 #sheet { max-height:36%; max-height:calc(var(--viewport-height,100vh) * .36) }
 .detail { display:flex; align-items:center; gap:10px; margin-bottom:8px }
 .detail img { width:32px; height:32px }
@@ -67,9 +71,11 @@ p { margin:4px 0 0; color:var(--muted) }
 #done { width:100% }
 #sweepCatches button { display:block; width:100%; text-align:left; margin-top:4px }
 #sweepPanel { top:var(--panel-start,70px); bottom:auto; right:max(10px,env(safe-area-inset-right));
-  left:auto; transform:none; width:max-content;
+  left:auto; margin:0; width:max-content;
   max-width:calc(100% - max(10px,env(safe-area-inset-left)) - max(10px,env(safe-area-inset-right)));
-  max-height:var(--panel-height,40vh); padding:10px; border-radius:10px }
+  max-height:min(var(--panel-height,40vh), calc(var(--viewport-height,100vh) -
+    var(--panel-start,70px) - max(10px,env(safe-area-inset-bottom))));
+  padding:10px; border-radius:10px }
 </style>
 </head>
 <body>
@@ -81,6 +87,7 @@ p { margin:4px 0 0; color:var(--muted) }
   <button id="sweepVisibility" aria-label="显示已扫区域" aria-pressed="false">已扫区域</button>
   <button id="sweepButton" aria-expanded="false">刷奇波</button>
   <button id="theme" aria-label="切换主题" aria-pressed="false">◐</button>
+  <span id="mapNotices" role="status" hidden></span>
 </header>
 <section id="sweepPanel" aria-label="刷奇波" hidden>
   <p id="sweepStats" role="status"></p>
@@ -88,6 +95,7 @@ p { margin:4px 0 0; color:var(--muted) }
   <button id="spawnVisibility" title="压暗不会刷新奇波的区域（刷新点周围 40 米）" aria-pressed="false">刷新范围</button>
   <button id="sweepClear">清空今日</button>
   <button id="sweepUndoClear" disabled>撤销清空</button>
+  <p id="sweepActionStatus" role="status" hidden></p>
   <div id="sweepCatches"></div>
 </section>
 <div id="offline" role="status" hidden>连接已断开</div>
@@ -114,7 +122,7 @@ const visibleTiles = new Set();
 let moving = false, tap = null, pendingAction = null;
 let stream, retry = 500, reconnectTimer = null, connection = 0, lastEvent = 0;
 let activePage = true, expired = false, poiRequest = 0, poiVersion = -1;
-const SSE_STALE_MS = 35000, SSE_CHECK_MS = 5000;
+const SSE_STALE_MS = 15000, SSE_CHECK_MS = 1000;
 const pendingRequests = new Map();
 let poiTimer, frameId, doneTimer, finishDoneDelay;
 const MAX_DPR = 2, MAX_CANVAS_PIXELS = 3000000, ICON_LIMIT = 96;
@@ -447,21 +455,32 @@ async function loadSweep(delay = SWEEP_RETRY_MS) {
     }
   }
 }
-async function sweepAction(action) {
-  if (!state.region || sweepBusy || expired || !activePage) return;
+async function sweepAction(action, displayed = sweep) {
+  if (!state.region || !displayed || sweepBusy || expired || !activePage) return;
+  const desired = {record:!displayed.enabled, visibility:!displayed.visible,
+    spawn:!displayed.show_spawn_range};
+  const payload = {region:state.region, action, done:desired[action],
+    day:displayed.day, revision:displayed.revision};
   const region = state.region;
   sweepBusy = true;
+  $("sweepActionStatus").hidden = true;
   $("sweepUndoClear").disabled = true;
   for (const id of ["sweepRecord", "sweepVisibility", "spawnVisibility", "sweepClear"]) $(id).disabled = true;
   try {
-    await request("/api/sweep", response => {
-      if (!response.ok) throw Error(response.status);
+    await request("/api/sweep", async response => {
+      if (response.status === 409) throw Error(await response.text());
+      if (!response.ok) throw Error();
     }, {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({region, action})
+      body:JSON.stringify(payload)
     });
-  } catch {
-    if (!expired && region === state.region) $("sweepStats").textContent = "刷奇波设置更新失败";
+  } catch (error) {
+    if (!expired && region === state.region) {
+      const message = $("sweepActionStatus");
+      message.textContent = error.message.startsWith("扫图") ? error.message : "刷奇波设置更新失败";
+      message.hidden = false;
+      loadSweep();
+    }
   } finally {
     sweepBusy = false;
     $("sweepUndoClear").disabled = !sweep?.can_undo_clear;
@@ -476,25 +495,45 @@ $("sweepButton").onclick = () => {
   needsDraw = true;
 };
 $("sweepUndoClear").onclick = () => sweepAction("undo_clear");
-$("sweepRecord").onclick = () => sweepAction("toggle");
+$("sweepRecord").onclick = () => sweepAction("record");
 $("sweepVisibility").onclick = () => sweepAction("visibility");
 $("spawnVisibility").onclick = () => sweepAction("spawn");
-let clearTimer;
+let clearTimer, clearSnapshot;
 function resetSweepClear() {
   clearTimeout(clearTimer);
-  clearTimer = null;
+  clearTimer = clearSnapshot = null;
   $("sweepClear").textContent = "清空今日";
 }
 $("sweepClear").onclick = () => {
-  if (expired || !activePage) return;
+  if (expired || !activePage || !sweep) return;
   if (clearTimer) {
+    const displayed = clearSnapshot;
     resetSweepClear();
-    sweepAction("clear");
+    sweepAction("clear", displayed);
   } else {
     $("sweepClear").textContent = "确认清空";
+    clearSnapshot = sweep;
     clearTimer = setTimeout(resetSweepClear, 4000);
   }
 };
+
+function drawPersonalRoutes() {
+  ctx.lineCap = ctx.lineJoin = "round";
+  for (const stroke of sweep?.drawings || []) {
+    ctx.beginPath();
+    for (const [index, point] of stroke.points.entries()) {
+      const [x, y] = screen(...point);
+      if (index) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    }
+    ctx.strokeStyle = "#10151f";
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+}
 
 const PRESET_ALPHA = .85, PRESET_LINE_WIDTH = 2, PRESET_SPACING = 120;
 const PRESET_ARROW_SIZE = 5, PRESET_START_RADIUS = 9, PRESET_END_RADIUS = 4, PRESET_MARGIN = 72;
@@ -616,6 +655,10 @@ function useState(next) {
     firstFix = true;
     selected = null;
     pois = [];
+    nearbyPois = false;
+    clearTimeout(poiPanTimer);
+    poiPanTimer = null;
+    showMapNotices();
     categories = {};
     poiVersion = -1;
     if (coverageController) coverageController.abort();
@@ -626,6 +669,7 @@ function useState(next) {
     loadSpawnLayer(state.region, null);
     resetSweepClear();
     $("sweepStats").textContent = "正在加载…";
+    $("sweepActionStatus").hidden = true;
     $("sweepCatches").textContent = "";
   }
   const now = performance.now();
@@ -730,11 +774,11 @@ async function reconnect() {
 function connect() {
   if (!activePage || expired || stream || reconnectTimer !== null) return;
   connection++;
-  lastEvent = Date.now();
+  lastEvent = performance.now();
   const source = stream = new EventSource("/events");
   source.onopen = () => {
     if (stream !== source) return;
-    lastEvent = Date.now();
+    lastEvent = performance.now();
     retry = 500;
     poiVersion = -1;
     showConnection("");
@@ -744,7 +788,7 @@ function connect() {
   function listen(name, callback) {
     source.addEventListener(name, event => {
       if (stream !== source) return;
-      lastEvent = Date.now();
+      lastEvent = performance.now();
       if (callback) callback(event);
     });
   }
@@ -757,16 +801,17 @@ function connect() {
   source.onerror = () => { if (stream === source) reconnect(); };
 }
 function checkConnection() {
-  if (activePage && !document.hidden && stream && Date.now() - lastEvent >= SSE_STALE_MS) reconnect();
+  if (activePage && !document.hidden && stream && performance.now() - lastEvent >= SSE_STALE_MS) reconnect();
 }
 const connectionCheck = setInterval(checkConnection, SSE_CHECK_MS);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) resetPointers();
-  else checkConnection();
+  else networkChanged();
 });
 function networkChanged() {
-  if (stream) reconnect();
-  else connect();
+  if (!activePage || expired) return;
+  disconnect();
+  connect();
 }
 window.addEventListener("online", () => {
   if (expired) return;
@@ -796,15 +841,39 @@ window.addEventListener("pageshow", () => {
   connect();
 });
 
+let nearbyPois = false, poiCenter, poiPanTimer;
+function poiCenterKey() {
+  return Math.floor(cx / 256) + ":" + Math.floor(cy / 256);
+}
+function refreshNearbyPois() {
+  if (!nearbyPois || poiPanTimer || !stream || poiCenter === poiCenterKey()) return;
+  poiPanTimer = setTimeout(() => {
+    poiPanTimer = null;
+    loadPois();
+  }, 500);
+}
+function showMapNotices(payload) {
+  const notices = [];
+  if (payload?.filtered) notices.push("按电脑端筛选显示");
+  if (payload?.nearby != null) notices.push(`点位较多，只显示附近 ${payload.nearby} 个`);
+  const label = $("mapNotices");
+  label.textContent = notices.join(" · ");
+  label.hidden = !notices.length;
+}
 async function loadPois() {
   const region = state.region;
   if (!region || expired || !activePage) return;
   clearTimeout(poiTimer);
   const request = ++poiRequest;
   try {
-    const payload = await jsonRequest("/api/pois?region=" + encodeURIComponent(region));
+    const centerKey = poiCenterKey();
+    const payload = await jsonRequest("/api/pois?region=" + encodeURIComponent(region) +
+      "&x=" + Math.round(cx) + "&y=" + Math.round(cy));
     if (request !== poiRequest || region !== state.region) return;
     poiVersion = payload.version;
+    poiCenter = centerKey;
+    nearbyPois = payload.nearby != null;
+    showMapNotices(payload);
     pois = payload.points;
     categories = payload.categories;
     if (selected && !pois.some(p => p.id === selected)) selected = null;
@@ -1090,6 +1159,7 @@ function frame(now) {
   // 先排下一帧：本帧任何一步出错都不会让地图永久卡住。
   if (expired) return;
   frameId = requestAnimationFrame(frame);
+  refreshNearbyPois();
   if (canvas.clientWidth <= 0 || canvas.clientHeight <= 0) return;
   const nextWidth = canvas.clientWidth, nextHeight = canvas.clientHeight;
   const ratio = Math.min(window.devicePixelRatio || 1, MAX_DPR,
@@ -1128,6 +1198,7 @@ function frame(now) {
       drawRegions();
       drawSweep();
       drawPresets();
+      drawPersonalRoutes();
       drawPins();
       drawCatches();
       drawPlayer(marker);

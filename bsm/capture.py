@@ -11,7 +11,7 @@ import sys
 
 import numpy as np
 
-from .calibrate import (calibrate_cloud_minimap, calibrate_minimap, clipped_roi, pad_roi, plausible,
+from .calibrate import (calibrate_cloud_minimap, calibrate_minimap, clipped_roi, game_viewport, pad_roi, plausible,
                         prior_circle, prior_distance, roi_bounds, search_size)
 from . import config
 from .config import load, save_calibration
@@ -19,6 +19,27 @@ from .mount import mount_crop
 
 DPI_AWARENESS_RESULT = None
 REFERENCE_ROI = (40, 20, 350, 310)
+
+
+class CaptureHealth:
+    def __init__(self):
+        self.problem = None
+        self.since = 0
+
+    def update(self, now, frame, state, fullscreen, foreground, hwnd, *, dark_client=False):
+        problem = None
+        if state == "抓屏失败":
+            problem = "抓屏失败"
+        elif fullscreen and foreground and (dark_client or self.dark(frame)):
+            problem = "全屏画面过暗"
+        identity = hwnd, problem
+        if identity != self.problem:
+            self.problem, self.since = identity, now
+        return f"{problem}，请试试无边框或窗口化" if problem and now - self.since >= 3 else None
+
+    @staticmethod
+    def dark(frame):
+        return bool(isinstance(frame, np.ndarray) and frame.size and frame[::4, ::4].max() <= 18)
 
 
 def scaled_roi(left, top, width, height):
@@ -32,6 +53,9 @@ def scaled_roi(left, top, width, height):
 
 
 if sys.platform == "win32":
+    class MonitorInfo(c.Structure):
+        _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
     user = c.WinDLL("user32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     enum_proc = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
@@ -62,6 +86,8 @@ if sys.platform == "win32":
     set_foreground = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
     is_window = bind(user, "IsWindow", w.BOOL, w.HWND)
     _key_state = bind(user, "GetAsyncKeyState", c.c_short, c.c_int)
+    monitor_from_window = bind(user, "MonitorFromWindow", w.HMONITOR, w.HWND, w.DWORD)
+    get_monitor_info = bind(user, "GetMonitorInfoW", w.BOOL, w.HMONITOR, c.POINTER(MonitorInfo))
 
     def mouse_down():
         return any(_key_state(k) & 0x8000 for k in (1, 2, 0x12))  # 鼠标左右键或 Alt 按住 = 用户在主动切换
@@ -319,6 +345,11 @@ class Capture:
         self.preferred_window = None
         self.cloud = False
         self.viewport = None
+        self.next_viewport_check = 0
+        self.viewport_misses = 0
+        self.overlay_rect = None
+        self.fullscreen = False
+        self.dark_client = False
         self.next_calibration = 0
         self.last_good = 0
         self.client_key = None
@@ -338,7 +369,7 @@ class Capture:
     def reset_calibration(self, now):
         if self.client_key is None:
             return False
-        _, width, height = self.client_key
+        width, height = self.client_key[1:3]
         size = f"{width}x{height}"
         if not self.cloud:
             with config._SAVE_LOCK:
@@ -366,6 +397,9 @@ class Capture:
     def window_snapshot(self):
         return self._window_snapshot
 
+    def foreground_now(self):
+        return bool(self.hwnd and foreground() == self.hwnd)
+
     def report(self, state, now):
         if self.client_key is None:
             return
@@ -374,7 +408,7 @@ class Capture:
         if state == "已定位":
             self.recovery_index = 0
             if self.circle is not None and not self.cloud:
-                _, width, height = self.client_key
+                width, height = self.client_key[1:3]
                 self._save_calibration(f"{width}x{height}")
 
     def _save_calibration(self, size):
@@ -401,12 +435,22 @@ class Capture:
     def _grab(self, roi):
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
 
-    def _calibrate(self, left, top, width, height, size, *, recover=False):
+    def occluded(self, left, top, width, height):
+        from .overlay import intersects_roi
+        overlay = getattr(self, "overlay_rect", None)
+        return overlay is not None and intersects_roi(overlay, (left, top, width, height), margin=0)
+
+    def _calibrate(self, left, top, width, height, size, *, recover=False, cloud_frame=None):
         if self.cloud:
-            frame = self._grab(dict(left=left, top=top, width=width, height=height))
+            if self.occluded(left, top, width, height):
+                return
+            frame = cloud_frame if cloud_frame is not None else self._grab(
+                dict(left=left, top=top, width=width, height=height))
+            self.dark_client = CaptureHealth.dark(frame)
             detection, source, self.viewport = calibrate_cloud_minimap(frame)
             if detection is not None:
                 self._use_circle(size, detection[:3], source)
+            self.client_key = (*self.client_key[:6], self.viewport)
             return
         # Give each crop a search window before switching to the next recovery mode.
         mode = self.recovery_index % 3
@@ -418,9 +462,10 @@ class Capture:
                 self.check_cache = False
                 return
         sw, sh = search_size(width, height)
-        if min(sw, sh) < 20:
+        if min(sw, sh) < 20 or self.occluded(left, top, sw, sh):
             return
         frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+        self.dark_client = CaptureHealth.dark(frame)
         cached = self.circle if self.check_cache and not recover else None
         detection, source = calibrate_minimap(frame, (width, height), cached,
                                               prefer_hough=recover and mode == 0)
@@ -448,6 +493,8 @@ class Capture:
         elif region is not None:
             x, y, width, height = region
             left, top = left + x, top + y
+        if self.occluded(left, top, width, height):
+            return None
         from mss.exception import ScreenShotError
         try:
             return self._grab(dict(left=left, top=top, width=width, height=height))
@@ -485,25 +532,40 @@ class Capture:
             self.next_find = now + 1
         cloud = bool(isinstance(preference, GameWindowPreference) and self.hwnd
                      and preference.hwnd == self.hwnd and preference["class"] not in ENGINE_CLASSES)
-        self.is_foreground = bool(self.hwnd and foreground() == self.hwnd)
+        self.is_foreground = self.foreground_now()
         client = window_client(self.hwnd)
         if client is None:
+            self.fullscreen = False
+            self.dark_client = False
             if isinstance(preference, GameWindowPreference):
                 preference.diagnostics = None
             self.client_key = None
             self._window_snapshot = (self.hwnd, None, None)
             return None, "未找到游戏"
         left, top, width, height = client
-        key = self.hwnd, width, height
+        monitor = monitor_from_window(self.hwnd, 2) if sys.platform == "win32" else None
+        self.fullscreen = False
+        if monitor:
+            info = MonitorInfo(c.sizeof(MonitorInfo))
+            if get_monitor_info(monitor, c.byref(info)):
+                bounds = info.monitor
+                self.fullscreen = (left, top, left + width, top + height) == (
+                    bounds.left, bounds.top, bounds.right, bounds.bottom)
+        key = self.hwnd, width, height, monitor, self.window_dpi(), cloud
         size = f"{width}x{height}"
-        if key != self.client_key or cloud != self.cloud:
+        if self.client_key is None or key != self.client_key[:6]:
+            old_key = self.client_key
             self.cloud = cloud
             self.viewport = None
-            self.client_key = key
+            self.next_viewport_check = now
+            self.viewport_misses = 0
+            self.dark_client = False
+            self.client_key = (*key, None)
             self.last_good = now
             self.check_cache = False
             self.logged_calibration = None
-            cached = None if cloud else self.calibration.get(size)
+            same_geometry = old_key is None or old_key[3:5] == key[3:5]
+            cached = self.calibration.get(size) if not cloud and same_geometry else None
             self.circle = None
             self.circle_source = "default"
             self.recovery_index = 0
@@ -517,6 +579,23 @@ class Capture:
                     self.check_cache = prior_distance(self.circle, prior_circle(width, height)) > .05
                     if not self.check_cache:
                         self._use_circle(size, self.circle, "cache")
+        cloud_frame = None
+        if (cloud and self.circle is not None and self.is_foreground
+                and now >= getattr(self, "next_viewport_check", 0)
+                and not self.occluded(*client)):
+            self.next_viewport_check = now + 2
+            cloud_frame = self._grab(dict(left=left, top=top, width=width, height=height))
+            self.dark_client = CaptureHealth.dark(cloud_frame)
+            viewport = game_viewport(cloud_frame)
+            self.viewport_misses = self.viewport_misses + 1 if viewport is None else 0
+            changed = (self.viewport is not None and self.viewport_misses >= 2 if viewport is None
+                       else self.viewport is None or any(abs(a - b) > 8 for a, b in zip(viewport, self.viewport)))
+            if changed:
+                self.viewport = viewport
+                self.client_key = (*key, viewport)
+                self.circle = None
+                self.circle_source = "default"
+                self.next_calibration = self.last_good = now
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
         if recover:
@@ -526,12 +605,14 @@ class Capture:
         if now >= self.next_calibration and calibrate and self.is_foreground:
             self.next_calibration = now + (5 if recover else 3)
             calibrating()
-            self._calibrate(*client, size, recover=recover)
+            if cloud_frame is None:
+                self._calibrate(*client, size, recover=recover)
+            else:
+                self._calibrate(*client, size, recover=recover, cloud_frame=cloud_frame)
         if isinstance(preference, GameWindowPreference):
             preference.diagnostics = ({
                 "window_type": "云游戏窗口", "viewport_rect": self.viewport,
                 "window_class": preference["class"], "window_exe_stem": preference["exe_stem"],
-                "window_title": preference["title"],
             } if cloud else None)
         if cloud and self.circle is None:
             self._window_snapshot = (self.hwnd, client, None)
@@ -539,11 +620,13 @@ class Capture:
         roi, padding = capture_roi(*client, self.circle)
         screen_roi = tuple(roi[k] for k in ("left", "top", "width", "height")) if roi else None
         self._window_snapshot = (self.hwnd, client, screen_roi)
-        if roi is None:
+        if roi is None or self.occluded(*screen_roi):
             return None, "小地图不可见"
         if not roi["width"] or not roi["height"]:
             return pad_roi(np.zeros((0, 0, 3), dtype=np.uint8), padding), None
         center = w.POINT(roi["left"] + roi["width"]//2, roi["top"] + roi["height"]//2)
         if ancestor(window_from_point(center), 2) != self.hwnd:
             return None, "小地图不可见"
-        return pad_roi(self._grab(roi), padding), None
+        frame = self._grab(roi)
+        self.dark_client = CaptureHealth.dark(frame)
+        return pad_roi(frame, padding), None

@@ -55,9 +55,28 @@ def screen_to_relative(position, client):
     return (position[0]-x)/width, (position[1]-y)/height
 
 
-def clamp_rect(rect, client):
+def monitor_work_area(hwnd):
+    if not hasattr(capture, "monitor_from_window"):
+        return None
+    monitor = capture.monitor_from_window(hwnd, 2)
+    if monitor:
+        info = capture.MonitorInfo(c.sizeof(capture.MonitorInfo))
+        if capture.get_monitor_info(monitor, c.byref(info)):
+            work = info.work
+            return work.left, work.top, work.right - work.left, work.bottom - work.top
+    return None
+
+
+def clamp_rect(rect, client, work_area=None):
     x, y, width, height = rect
     left, top, cw, ch = client
+    if work_area:
+        wx, wy, ww, wh = work_area
+        right, bottom = min(left + cw, wx + ww), min(top + ch, wy + wh)
+        left, top = max(left, wx), max(top, wy)
+        cw, ch = right - left, bottom - top
+        if min(cw, ch) <= 0:
+            return None
     width = min(cw, 600, max(160, width))
     height = min(ch, 600, max(160, height))
     return (max(left, min(x, left+cw-width)), max(top, min(y, top+ch-height)),
@@ -257,7 +276,9 @@ class OverlayWindow:
             rect = x, y, min(left+cw-x, point.x-x+width-ox), min(top+ch-y, point.y-y+height-oy)
         else:
             rect = point.x-ox, point.y-oy, width, height
-        rect = clamp_rect(rect, self.client)
+        rect = clamp_rect(rect, self.client, self.work_area)
+        if rect is None:
+            return
         if rect != self.rect:
             self.settings["x"], self.settings["y"] = screen_to_relative(rect[:2], self.client)
             self.settings["w"], self.settings["h"] = (max(160, size) for size in rect[2:])
@@ -274,6 +295,7 @@ class OverlayWindow:
             self.overlap = False
             self.hide()
             return
+        self.work_area = monitor_work_area(hwnd)
         show = self.editing or self.preview or capture.foreground() == hwnd
         if not show:
             self.hide()
@@ -285,7 +307,11 @@ class OverlayWindow:
         cfg = self.settings
         default_size = max(180, round(300*self.client[3]/1440))
         rect = clamp_rect((*relative_to_screen((cfg["x"], cfg["y"]), self.client),
-                           cfg["w"] or default_size, cfg["h"] or default_size), self.client)
+                           cfg["w"] or default_size, cfg["h"] or default_size), self.client, self.work_area)
+        if rect is None:
+            self.overlap = False
+            self.hide()
+            return
         if roi and previous_client[2:] == self.client[2:]:
             roi = (roi[0]+self.client[0]-previous_client[0],
                    roi[1]+self.client[1]-previous_client[1], *roi[2:])

@@ -203,7 +203,7 @@ class FogAndTemporalTests(unittest.TestCase):
             self.assertIsNone(fix)
             self.assertEqual(state, FOG_STATE)
             self.assertEqual(hints.search_hint(fix, state, now),
-                             "当前位置在小地图上还没探索，探索后才能定位")
+                             "小地图未开图区域，探索后方可定位")
             self.assertFalse(hints.diagnostic_buttons.winfo_manager())
         self.assertFalse(tracker.matcher.mock_calls)
 

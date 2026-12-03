@@ -6,66 +6,57 @@ import numpy as np
 from bsm.mount import MountMonitor, MountState, detect_mount_state, mount_crop
 
 
-def _draw_circle_slot(img, dx_h, cy_h, *, dark_bg=40, ring_v=None, icon=None):
+RIDE_KEYS = ((.250, "Space", .037), (.171, "Shift", .029), (.075, "E", .007))
+FOOT_KEYS = ((.342, "Shift", .029), (.256, "Q", .010), (.165, "E", .007), (.074, "R", .008))
+
+
+def _draw_keycap(img, dx_h, label, text_w):
+    """深色胶囊 + 白字，文字宽度按真实界面比例缩放。"""
     h, w = img.shape[:2]
-    cx, cy = int(round(w - dx_h * h)), int(round(cy_h * h))
-    r_disc = max(7, int(round(0.029 * h)))
-    r_in = max(6, int(round(0.023 * h)))
-    cv2.circle(img, (cx, cy), r_disc, (dark_bg, dark_bg, dark_bg), -1)
-    if ring_v is not None:
-        cv2.circle(img, (cx, cy), int(round(0.031 * h)), (ring_v, ring_v, ring_v), max(2, int(round(0.004 * h))))
-    if icon == "wing":
-        cv2.ellipse(img, (cx, cy), (int(r_in * 0.78), int(r_in * 0.35)), -20, 0, 360, (240, 240, 240), -1)
-    elif icon == "digit":
-        dw = max(2, int(round(r_in * 0.28)))
-        cv2.rectangle(img, (cx - dw, cy - int(r_in * 0.48)), (cx + dw, cy + int(r_in * 0.48)), (220, 220, 220), -1)
-    elif icon == "bright":
-        cv2.circle(img, (cx, cy), int(r_in * 0.65), (235, 235, 235), -1)
+    cx, cy = w - dx_h * h, .9685 * h
+    pill_w = max(text_w + .012, .024) * h
+    cv2.rectangle(img, (round(cx - pill_w / 2), round(cy - .011 * h)), (round(cx + pill_w / 2), round(cy + .011 * h)),
+                  (60, 55, 55), -1)
+    thick = max(1, round(h / 900))
+    (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 1, thick)
+    scale = text_w * h / max(1, tw)
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+    cv2.putText(img, label, (round(cx - tw / 2), round(cy + th / 2)), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                (245, 245, 245), thick, cv2.LINE_AA)
 
 
-def _draw_keycap(img, dx_h, label="Shift"):
-    h, w = img.shape[:2]
-    cx = int(round(w - dx_h * h))
-    y = int(round(0.975 * h))
-    scale = max(0.35, h / 1440.0 * 0.85)
-    cv2.putText(img, label, (cx - int(0.022 * h), y), cv2.FONT_HERSHEY_SIMPLEX, scale, (245, 245, 245), 2)
-
-
-def _make_mounted_canvas(w=1280, h=720, dash_ready=True):
-    img = np.full((h, w, 3), (85, 115, 70), dtype=np.uint8)
-    _draw_circle_slot(img, 0.068, 0.922, dark_bg=45, ring_v=None, icon="bright")
-    _draw_circle_slot(img, 0.152, 0.925, dark_bg=38, ring_v=None, icon="wing" if dash_ready else "digit")
-    _draw_circle_slot(img, 0.225, 0.925, dark_bg=45, ring_v=None, icon=None)
-    _draw_keycap(img, 0.152, "Shift")
-    _draw_keycap(img, 0.225, "Space")
-    return img
-
-
-def _make_unmounted_canvas(w=1280, h=720):
-    img = np.full((h, w, 3), (95, 130, 80), dtype=np.uint8)
-    _draw_circle_slot(img, 0.068, 0.922, dark_bg=110, ring_v=230, icon="bright")
-    _draw_circle_slot(img, 0.152, 0.925, dark_bg=115, ring_v=210, icon="bright")
-    _draw_circle_slot(img, 0.225, 0.925, dark_bg=120, ring_v=210, icon="bright")
-    _draw_circle_slot(img, 0.308, 0.926, dark_bg=125, ring_v=None, icon="bright")
-    _draw_keycap(img, 0.068, "R")
-    _draw_keycap(img, 0.152, "E")
-    _draw_keycap(img, 0.225, "Q")
-    _draw_keycap(img, 0.308, "Shift")
+def _canvas(w, h, keys, bg=(85, 115, 70)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
+    for dx, label, text_w in keys:
+        cv2.circle(img, (round(w - dx * h), round(.918 * h)), round(.029 * h), (45, 40, 40), -1)
+        _draw_keycap(img, dx, label, text_w)
     return img
 
 
 class MountTests(unittest.TestCase):
-    def test_detects_mounted_ready_cooldown_and_unmounted(self):
-        for w, h in ((1024, 640), (1920, 1080), (2560, 1440)):
-            self.assertEqual(detect_mount_state(_make_mounted_canvas(w, h, dash_ready=True)), MountState(True))
-            self.assertEqual(detect_mount_state(_make_mounted_canvas(w, h, dash_ready=False)), MountState(True))
-            self.assertEqual(detect_mount_state(_make_unmounted_canvas(w, h)), MountState())
-            x, y = mount_crop(w, h)
-            mounted = _make_mounted_canvas(w, h)
-            self.assertEqual(detect_mount_state(mounted[y:, x:], (w, h)), MountState(True))
+    def test_riding_and_walking_hud_on_various_sizes_and_backgrounds(self):
+        for w, h in ((1024, 640), (1280, 720), (1920, 1080), (2560, 1440), (3440, 1440)):
+            for bg in ((85, 115, 70), (200, 170, 245), (120, 200, 230)):  # 草地 / 粉色花丛 / 沙地
+                with self.subTest(size=(w, h), bg=bg):
+                    riding, walking = _canvas(w, h, RIDE_KEYS, bg), _canvas(w, h, FOOT_KEYS, bg)
+                    self.assertEqual(detect_mount_state(riding), MountState(True))
+                    self.assertEqual(detect_mount_state(walking), MountState(False))
+                    x, y = mount_crop(w, h)
+                    self.assertEqual(detect_mount_state(riding[y:, x:], (w, h)), MountState(True))
+                    self.assertEqual(detect_mount_state(walking[y:, x:], (w, h)), MountState(False))
 
-        self.assertEqual(detect_mount_state(np.zeros((720, 1280, 3), dtype=np.uint8)), MountState())
-        self.assertEqual(detect_mount_state(np.full((720, 1280, 3), 240, dtype=np.uint8)), MountState())
+    def test_unreadable_hud_returns_none(self):
+        self.assertIsNone(detect_mount_state(None))
+        self.assertIsNone(detect_mount_state(np.zeros((720, 1280, 3), dtype=np.uint8)))
+        self.assertIsNone(detect_mount_state(np.full((720, 1280, 3), 240, dtype=np.uint8)))
+        self.assertIsNone(detect_mount_state(np.zeros((100, 150, 3), dtype=np.uint8)))
+        # 只剩一个胶囊（被特效挡住一半）时不下结论。
+        self.assertIsNone(detect_mount_state(_canvas(1920, 1080, RIDE_KEYS[:1])))
+        # 世界地图标题这类横贯整行的文字：两个胶囊之间也有字，不能当成 Q / E。
+        banner = _canvas(1280, 720, ())
+        for dx in (.31, .27, .25, .21, .17):
+            _draw_keycap(banner, dx, "W", .010)
+        self.assertIsNone(detect_mount_state(banner))
 
     def test_mount_monitor_debounce_and_reset(self):
         mon = MountMonitor(drop_frames=2)

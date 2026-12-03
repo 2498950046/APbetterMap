@@ -258,4 +258,5 @@ class AutoMarkTests(unittest.TestCase):
             source.export_to(root / "export.json")
             target = UserStore(root / "target.json")
             target.import_from(root / "export.json")
-            self.assertIs(target.data["auto_done"], False)
+            # 普通进度导入不改本地设置（第 47 轮）；只有显式迁移才采用旧设置。
+            self.assertIs(target.data["auto_done"], True)

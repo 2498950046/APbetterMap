@@ -317,19 +317,20 @@ def regions_if_ready(path=REGION_FILE):
     with _LOCK:
         if key in _READY:
             return _READY[key]
-        if key in _PENDING:
-            return None
-        _PENDING.add(key)
         generation = _GENERATION
+        pending_key = generation, key
+        if pending_key in _PENDING:
+            return None
+        _PENDING.add(pending_key)
 
     def run():
         try:
-            result = load_regions(path)
+            result = load_regions(path, revision=generation)
         except Exception:  # 不能让后台线程把 _PENDING 卡住
             logging.exception("区域边界计算失败")
             result = {}
         with _LOCK:
-            _PENDING.discard(key)
+            _PENDING.discard(pending_key)
             if generation != _GENERATION:
                 return  # 计算期间素材被替换：丢弃旧结果，下次调用重新算
             _READY[key] = result
