@@ -8,14 +8,15 @@ from queue import Empty
 from threading import Thread
 from time import perf_counter, time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 import webbrowser
 
 from PIL import Image, ImageTk
 
 from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
-from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
-                      suppress_startup_activation)
+from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
+                      game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
+                      show_window, suppress_startup_activation)
 from .config import save
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
@@ -107,6 +108,10 @@ class MapWindow:
         self.root, self.settings, self.worker = root, settings, worker
         set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
+        saved_window = self.store.data.get("game_window")
+        self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
+        self.game_missing_since = None
+        self.game_window_card = None
         self.sweep = SweepTracker.from_data(self.store.data["sweep"], store=self.store)
         self.catch_root = self.store.path.parent.parent
         self.catch_viewer = None
@@ -301,6 +306,15 @@ class MapWindow:
         self.status_label = ttk.Label(status_bar, textvariable=display, padding=(10, 4),
                                       style="Status.TLabel")
         self.status_label.pack(side="left")
+        self.game_window_buttons = tk.Frame(status_bar, bg=C.STATUS)
+        Pill(self.game_window_buttons, self.choose_game_window, "手动选择游戏窗口",
+             compact=True, background=C.STATUS).pack(side="left")
+        Pill(self.game_window_buttons, self.save_diagnostic, "保存诊断",
+             compact=True, background=C.STATUS).pack(side="left")
+        self.restore_game_window = Pill(status_bar, lambda: self.set_game_window(None),
+                                        "恢复自动识别", compact=True, background=C.STATUS)
+        if self.worker.game_window:
+            self.restore_game_window.pack(side="right", before=self.status_label)
         self.lan_status = tk.StringVar()
         ttk.Label(status_bar, textvariable=self.lan_status, style="Status.TLabel").pack(side="left")
         self.lan_link_button = Pill(status_bar, lambda: self.show_lan_links(self.lan_urls),
@@ -360,6 +374,7 @@ class MapWindow:
         c.bind("<Motion>", self.hover)
         c.bind("<Leave>", lambda _: self.hide_tooltip())
         root.bind("<Control-f>", self.focus_search)
+        root.bind("<Escape>", self.close_game_window_card, add="+")
         root.bind("<Control-z>", lambda event: None if isinstance(event.widget, (tk.Entry, ttk.Entry))
                   else self.undo_last())
         root.bind("<KeyPress-f>", self.follow_key)
@@ -1676,6 +1691,8 @@ class MapWindow:
         mapping = set_palette("light" if C.name == "dark" else "dark")
         apply_theme(self.root)
         recolor(self.root, mapping)
+        if getattr(self, "game_window_card", None) is not None:
+            self.draw_game_window_choices()
         self.menu.configure(bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED, activeforeground=C.TEXT)
         try:
             dark_title(ancestor(self.root.winfo_id(), 2), C.name == "dark")
@@ -1870,6 +1887,8 @@ class MapWindow:
             self.place_assets_card()
         if self.lan_card.winfo_manager():
             self.place_lan_card()
+        if self.game_window_card is not None:
+            self.place_game_window_card()
         self.request_draw()
 
     def build_lan_card(self):
@@ -2593,6 +2612,177 @@ class MapWindow:
     def reset_minimap_calibration(self):
         self.worker.calibration_reset.set()
 
+    def update_game_window_buttons(self, state, now):
+        if state == "已定位":
+            self.close_game_window_card()
+        if state != "未找到游戏":
+            self.game_missing_since = None
+            self.game_window_buttons.pack_forget()
+        elif self.game_missing_since is None:
+            self.game_missing_since = now
+        elif now - self.game_missing_since >= 5 and not self.game_window_buttons.winfo_manager():
+            self.game_window_buttons.pack(side="right", before=self.status_label)
+
+    def set_game_window(self, preference, *, hwnd=None):
+        previous = self.store.data.get("game_window")
+        self.store.data["game_window"] = preference
+        try:
+            self.store.save()
+        except (OSError, ValueError):
+            self.store.data["game_window"] = previous
+            logging.exception("保存游戏窗口设置失败")
+            self.tracking_notice("保存游戏窗口设置失败")
+            return False
+        self.worker.game_window = GameWindowPreference(preference) if preference else None
+        if preference:
+            self.worker.game_window.picked_hwnd = hwnd
+            self.restore_game_window.pack(side="right", before=self.status_label)
+        else:
+            self.restore_game_window.pack_forget()
+        if preference and preference["class"] not in ENGINE_CLASSES:
+            self.tracking_notice("已保存云游戏窗口")
+        else:
+            self.tracking_notice("已保存游戏窗口" if preference else "已恢复自动识别")
+        return True
+
+    def choose_game_window(self):
+        if self.game_window_card is not None:
+            self.game_window_card.lift()
+            return
+        card = self.game_window_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
+                                                highlightthickness=1, padx=10, pady=8)
+        family = "Microsoft YaHei UI"
+        self.game_window_title_font = font.Font(card, family=family, size=10, weight="bold")
+        self.game_window_detail_font = font.Font(card, family=family, size=9)
+        header = self.game_window_header = tk.Frame(card, bg=C.PANEL)
+        header.pack(fill="x")
+        tk.Label(header, text="选择游戏窗口", bg=C.PANEL, fg=C.TEXT,
+                 font=(family, 12, "bold")).pack(anchor="w")
+        self.game_window_hint = tk.Label(header, text="找不到游戏时，在这里选游戏主窗口或云游戏窗口，软件会记住",
+                                        bg=C.PANEL, fg=C.MUTED, font=(family, 9), justify="left")
+        self.game_window_hint.pack(anchor="w")
+        footer = self.game_window_footer = tk.Frame(card, bg=C.PANEL)
+        footer.pack(side="bottom", fill="x", pady=(6, 0))
+        Pill(footer, self.refresh_game_window_choices, "刷新", compact=True).pack(side="left")
+        self.game_window_auto = Pill(footer, self.restore_game_window_choice, "恢复自动识别", compact=True)
+        if self.store.data.get("game_window"):
+            self.game_window_auto.pack(side="left", padx=4)
+        Pill(footer, self.close_game_window_card, "关闭", compact=True).pack(side="right")
+        self.game_window_toggle = Pill(header, self.toggle_other_game_windows, "显示其他窗口", compact=True)
+        self.game_window_toggle.pack(anchor="e")
+        rows = self.game_window_rows = tk.Canvas(card, bg=C.FIELD, highlightthickness=0,
+                                                 yscrollincrement=12, takefocus=False)
+        rows.pack(fill="both", expand=True)
+        rows.bind("<Configure>", lambda _: self.draw_game_window_choices())
+        rows.bind("<MouseWheel>", self.scroll_game_window_choices)
+        self.show_other_game_windows = False
+        self.refresh_game_window_choices()
+        card.after_idle(lambda: self.place_game_window_card() if self.game_window_card is card else None)
+
+    def close_game_window_card(self, _event=None):
+        if self.game_window_card is not None:
+            self.game_window_card.destroy()
+            self.game_window_card = None
+            return "break"
+
+    def restore_game_window_choice(self):
+        if self.set_game_window(None):
+            self.close_game_window_card()
+
+    def select_game_window_choice(self, window):
+        hwnd, stem, kind, title, _, _ = window
+        if self.set_game_window({"exe_stem": stem, "class": kind, "title": title}, hwnd=hwnd):
+            self.close_game_window_card()
+
+    def refresh_game_window_choices(self):
+        self.game_window_choices = game_window_choices()
+        self.game_window_rows.yview_moveto(0)
+        self.place_game_window_card()
+        self.draw_game_window_choices()
+
+    def toggle_other_game_windows(self):
+        self.show_other_game_windows = not self.show_other_game_windows
+        self.game_window_toggle.update_label("隐藏其他窗口" if self.show_other_game_windows else "显示其他窗口",
+                                             self.show_other_game_windows)
+        self.game_window_rows.yview_moveto(0)
+        self.place_game_window_card()
+        self.draw_game_window_choices()
+
+    def game_window_sections(self):
+        likely, other = self.game_window_choices
+        if self.show_other_game_windows and other:
+            return ([("可能是游戏", likely)] if likely else []) + [("其他窗口", other)]
+        return [("可能是游戏", likely)]
+
+    def place_game_window_card(self):
+        card = self.game_window_card
+        if card is None:
+            return
+        width = max(1, min(widgets.px(510), self.canvas.winfo_width() - 16))
+        self.game_window_hint.configure(wraplength=max(1, width - 24))
+        sections = self.game_window_sections()
+        rows_height = sum(widgets.px(26) + len(windows) * widgets.px(46) for _, windows in sections)
+        if not sections[0][1]:
+            rows_height += widgets.px(48)
+        chrome = self.game_window_header.winfo_reqheight() + self.game_window_footer.winfo_reqheight() + 24
+        limit = max(chrome + widgets.px(48), round(self.canvas.winfo_height() * .6))
+        height = max(1, min(chrome + rows_height, limit, self.canvas.winfo_height() - 16))
+        card.place(relx=.5, y=8, anchor="n", width=width, height=height)
+
+    def scroll_game_window_choices(self, event):
+        self.game_window_rows.yview_scroll(-round(event.delta / 40), "units")
+        return "break"
+
+    def draw_game_window_choices(self):
+        rows = self.game_window_rows
+        rows.delete("all")
+        width = rows.winfo_width()
+        left = widgets.px(10)
+        title_font = self.game_window_title_font
+        detail_font = self.game_window_detail_font
+        saved = getattr(self.worker, "game_window", None) or self.store.data.get("game_window")
+        current_window = preferred_game_window(chain.from_iterable(self.game_window_choices), saved)
+        y = 0
+        for heading, windows in self.game_window_sections():
+            rows.create_text(left, y + widgets.px(13), text=heading, fill=C.MUTED, font=detail_font, anchor="w")
+            y += widgets.px(26)
+            if not windows:
+                rows.create_text(left, y + widgets.px(4), text="没有找到游戏窗口，请先打开游戏，再点「刷新」",
+                                 fill=C.MUTED, font=detail_font, anchor="nw", width=max(1, width - 2 * left))
+                y += widgets.px(48)
+            for window in windows:
+                _, stem, kind, title, w, h = window
+                current = window == current_window
+                tag = f"window-{y}"
+                background = C.SELECTED if current else C.FIELD
+                box = rows.create_rectangle(2, y, width - 2, y + widgets.px(46), fill=background,
+                                            outline="", tags=(tag,))
+                if current:
+                    rows.create_text(width - left, y + widgets.px(13), text="当前", fill=C.ACCENT,
+                                     font=detail_font, anchor="e", tags=(tag,))
+                label = " ".join(title.split())
+                available = width - 2 * left - (widgets.px(38) if current else 0)
+                if title_font.measure(label) > available:
+                    while label and title_font.measure(label + "…") > available:
+                        label = label[:-1]
+                    label += "…"
+                rows.create_text(left, y + widgets.px(13), text=label, fill=C.TEXT, font=title_font,
+                                 anchor="w", tags=(tag,))
+                detail = f"{stem}.exe · {w}×{h}"
+                if web_browser(stem):
+                    detail += " · 网页"
+                rows.create_text(left, y + widgets.px(33), text=detail, fill=C.MUTED,
+                                 font=detail_font, anchor="w", tags=(tag,))
+                def highlight(hover, item=box, selected=current):
+                    rows.configure(cursor="hand2" if hover else "")
+                    rows.itemconfigure(item, fill=C.HOVER if hover else C.SELECTED if selected else C.FIELD)
+
+                rows.tag_bind(tag, "<Enter>", lambda _, paint=highlight: paint(True))
+                rows.tag_bind(tag, "<Leave>", lambda _, paint=highlight: paint(False))
+                rows.tag_bind(tag, "<Button-1>", lambda _, choice=window: self.select_game_window_choice(choice))
+                y += widgets.px(46)
+        rows.configure(scrollregion=(0, 0, width, y))
+
     def resume_optional(self, feature):
         self.worker.resume_sampling.put(feature)
         self.sampling_notices[:] = [notice for notice in self.sampling_notices
@@ -2606,6 +2796,10 @@ class MapWindow:
             if snapshot is None:
                 self.tracking_notice("暂无定位诊断")
                 return
+            preference = self.worker.game_window
+            cloud = getattr(preference, "diagnostics", None)
+            if cloud and not snapshot[3].get("game_not_found"):
+                snapshot = (*snapshot[:3], {**snapshot[3], **cloud})
             folder = export(snapshot)
         except Exception:
             logging.exception("保存诊断失败")
@@ -2798,6 +2992,7 @@ class MapWindow:
                     self.update_tracker_status(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
                     now = perf_counter()
+                    self.update_game_window_buttons(state, now)
                     hint = self.search_hint(fix, state, now)
                     if now >= max(self.route_limit_until, self.status_notice_until):
                         self.status.set(hint or f"{REGIONS.get(self.region, '地图')}  ·  {score}{fps:.1f} 帧/秒")

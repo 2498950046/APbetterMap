@@ -126,6 +126,41 @@ def detect_mount_state(frame_bgr, client_size=None):
 
 
 
+# 手机版界面（如 TapTap 云玩）：右下角大按钮在战斗界面一直存在；走路时它左侧有两个圆形技能按钮，
+# 骑乘（地面或飞行）时这两个按钮消失。比例按游戏画面高度，x 从画面右边算
+# （实测 2404x1352 画面：大按钮 (1925,988,120)，技能按钮 (1684,892,72)、(1692,1098,68)）。
+MOBILE_MAIN_BUTTON = (.3543, .7308, .0888)
+MOBILE_SKILL_BUTTONS = ((.5325, .6598, .0533), (.5266, .8121, .0503))
+MOBILE_HUD_MIN = 8.0       # 大按钮圆环得分：战斗界面 12~15，菜单/过场 < 3
+MOBILE_WALK_MIN = 12.0     # 两个技能按钮得分之和：走路 >= 22，骑乘 < 4
+MOBILE_RIDE_MAX = 6.0
+
+
+def _mobile_circles(width, height, specs):
+    return np.array([(width - dx * height, cy * height, r * height) for dx, cy, r in specs], np.float32)
+
+
+def detect_mobile_mount_state(view_bgr):
+    """手机版界面骑乘识别；view_bgr 为游戏画面（已去掉黑边/标题栏）。看不到战斗界面或拿不准时返回 None。"""
+    if view_bgr is None or view_bgr.size == 0:
+        return None
+    height, width = view_bgr.shape[:2]
+    if height < 300 or width < 500:
+        return None
+    from .calibrate import _ridge
+    gray = cv2.cvtColor(view_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    main, _ = _ridge(gray, _mobile_circles(width, height, (MOBILE_MAIN_BUTTON,)))
+    if float(main[0]) < MOBILE_HUD_MIN:
+        return None
+    skills, _ = _ridge(gray, _mobile_circles(width, height, MOBILE_SKILL_BUTTONS))
+    total = float(skills.sum())
+    if total >= MOBILE_WALK_MIN:
+        return MountState(False)
+    if total < MOBILE_RIDE_MAX:
+        return MountState(True)
+    return None
+
+
 class MountMonitor:
     """骑乘状态去抖器：退出骑乘需连续数帧未命中才清零，防止单帧遮挡/特效闪烁误停。"""
 

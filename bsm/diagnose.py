@@ -12,6 +12,7 @@ from urllib.parse import unquote
 import cv2
 import numpy as np
 
+from . import capture
 from .locator import CENTER, RADIUS, base_mask, normalized, visibility_quadrants
 from .mapdata import ROOT
 from .version import VERSION
@@ -91,9 +92,19 @@ def export(snapshot, *, directory=None, temp_directory=None, log_path=None, home
         "client_size", "window_dpi", "dpi_awareness_result", "prior", "circle",
         "circle_source", "prior_distance", "region_choice", "searched_scope",
         "loaded_regions", "search_outcomes") if key in metadata}
+    if metadata.get("window_type") == "云游戏窗口":
+        data.update({key: metadata[key] for key in ("window_type", "viewport_rect",
+                                                   "window_class", "window_exe_stem") if key in metadata})
+        if "window_title" in metadata:
+            data["window_title"] = _LOG_LOCATION.sub(_redact_location, metadata["window_title"])
     data.update(version=VERSION, frozen=bool(getattr(sys, "frozen", False)),
                 windows_build=sys.getwindowsversion().build if sys.platform == "win32" else None,
                 minimap_visible=bool(visible), quadrant_stats=None, image_stats=None)
+    if metadata.get("game_not_found"):
+        data["candidate_windows"] = [
+            {"exe_stem": stem, "class": kind, "size": [width, height]}
+            for _, stem, kind, _, width, height in capture.list_windows(engine_only=True)
+        ]
     png = None
     if frame is not None:
         try:

@@ -4,13 +4,14 @@ import ctypes as c
 from ctypes import wintypes as w
 import logging
 import math
+import os
 from pathlib import PureWindowsPath
 import re
 import sys
 
 import numpy as np
 
-from .calibrate import (calibrate_minimap, clipped_roi, pad_roi, plausible,
+from .calibrate import (calibrate_cloud_minimap, calibrate_minimap, clipped_roi, pad_roi, plausible,
                         prior_circle, prior_distance, roi_bounds, search_size)
 from . import config
 from .config import load, save_calibration
@@ -44,6 +45,7 @@ if sys.platform == "win32":
     window_pid = bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
     window_class = bind(user, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
     window_title = bind(user, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+    window_style = bind(user, "GetWindowLongW", c.c_long, w.HWND, c.c_int)
     visible = bind(user, "IsWindowVisible", w.BOOL, w.HWND)
     iconic = bind(user, "IsIconic", w.BOOL, w.HWND)
     client_rect = bind(user, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
@@ -103,6 +105,10 @@ SHIPPING = re.compile(r"[\s_-]+(?:win64(?:[\s_-]+shipping)?|shipping)$")
 SERVER = re.compile(r"[a-z]{2,6}[0-9]{0,2}")
 NOT_GAME = {"setup", "update", "patch", "launch", "launcher", "helper", "config",
             "repair", "crash", "report", "uninst", "demo", "editor", "test", "updater"}
+ENGINE_CLASSES = {"UnrealWindow", "UnityWndClass"}
+LATIN_TITLE = re.compile(r"azur[\s_-]*promilia")
+CHANNEL_EXE = re.compile(r"(?:tap(?:tap)?[\s_-]*azur[\s_-]*promilia|"
+                         r"azur[\s_-]*promilia[\s_-]*tap(?:tap)?)")
 
 
 def is_game_name(name):
@@ -119,49 +125,158 @@ def is_game_name(name):
 
 
 def game_title_fallback(title, class_name, width, height):
-    return (is_game_name(title) and class_name in {"UnrealWindow", "UnityWndClass"}
-            and width >= 640 and height >= 360)
+    title = title.casefold()
+    return (class_name in ENGINE_CLASSES and width >= 640 and height >= 360
+            and not any(word in title for word in NOT_GAME)
+            and game_title_keyword(title) not in ("", "云·"))
 
 
-def find_game():
-    candidates = []
-    front = foreground()
+def game_title_keyword(title):
+    title = title.casefold()
+    for keyword in ("蓝色星原", "旅谣"):
+        if keyword in title:
+            return keyword
+    if LATIN_TITLE.search(title):
+        return "azur promilia"
+    return "云·" if "云·" in title else ""
+
+
+WEB_BROWSERS = {"chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "arc", "360se", "360chrome",
+                "qqbrowser", "sogouexplorer", "2345explorer", "liebao", "maxthon", "quark", "chromium"}
+# 浏览器里标题带游戏名的多半是视频、攻略、Wiki 页面，只有像云游戏的才放进「可能是游戏」。
+NOT_CLOUD_PAGE = ("哔哩哔哩", "bilibili", "视频", "攻略", "wiki", "百科", "贴吧", "知乎", "抖音",
+                  "小红书", "youtube", "直播", "地图工具", "taptap")
+
+
+def web_browser(exe_stem):
+    return exe_stem.casefold() in WEB_BROWSERS
+
+
+def cloud_page(title):
+    title = title.casefold()
+    return (("云" in title or "cloud" in title) and game_title_keyword(title) != ""
+            and not any(word in title for word in NOT_CLOUD_PAGE))
+
+
+def browser_window(class_name):
+    name = class_name.casefold()
+    return name == "mozillawindowclass" or name.startswith("chrome_widgetwin_")
+
+
+def eligible_game_window(exe_stem, class_name, title):
+    stem, title = exe_stem.casefold(), title.casefold()
+    return (not browser_window(class_name)
+            and not any(word in stem or word in title for word in NOT_GAME))
+
+
+def list_windows(*, engine_only=False, include_minimized=False):
+    windows = []
     checked = {}
+    own_pid = os.getpid()
     path = c.create_unicode_buffer(32768)
     title = c.create_unicode_buffer(512)
     class_name = c.create_unicode_buffer(256)
 
     @enum_proc
     def visit(hwnd, _):
-        if not visible(hwnd) or iconic(hwnd):
+        if not visible(hwnd) or (not include_minimized and iconic(hwnd)):
+            return True
+        rect = w.RECT()
+        if not client_rect(hwnd, c.byref(rect)) or rect.right < 640 or rect.bottom < 360:
             return True
         pid = w.DWORD()
         window_pid(hwnd, c.byref(pid))
+        if pid.value == own_pid:
+            return True
+        kind = class_name.value if window_class(hwnd, class_name, len(class_name)) else ""
+        if engine_only and kind not in ENGINE_CLASSES:
+            return True
+        caption = title.value if window_title(hwnd, title, len(title)) else ""
         if pid.value not in checked:
             handle = open_process(0x1000, False, pid.value)
-            game = False
+            stem = ""
             if handle:
                 try:
                     size = w.DWORD(len(path))
                     if process_image(handle, 0, path, c.byref(size)):
                         exe = PureWindowsPath(path.value)
-                        game = exe.suffix.casefold() == ".exe" and is_game_name(exe.stem)
+                        if exe.suffix.casefold() == ".exe":
+                            stem = exe.stem
                 finally:
                     close_handle(handle)
-            checked[pid.value] = game
-        rect = w.RECT()
-        if not client_rect(hwnd, c.byref(rect)) or rect.right < 640 or rect.bottom < 360:
-            return True
-        area = rect.right * rect.bottom
-        if checked[pid.value]:
-            candidates.append((hwnd == front, area, hwnd))
-        elif window_title(hwnd, title, len(title)) and is_game_name(title.value):
-            if (window_class(hwnd, class_name, len(class_name))
-                    and game_title_fallback(title.value, class_name.value, rect.right, rect.bottom)):
-                candidates.append((hwnd == front, area, hwnd))
+            checked[pid.value] = stem
+        windows.append((hwnd, checked[pid.value], kind, caption, rect.right, rect.bottom))
         return True
 
     enum_windows(visit, 0)
+    return windows
+
+
+def game_window_choices():
+    """Return likely games and other selectable windows for the manual picker."""
+    likely, other = [], []
+    for window in list_windows(include_minimized=True):
+        hwnd, stem, kind, title, width, height = window
+        class_name = kind.casefold()
+        if (not stem or not kind or not title.strip() or width < 640 or height < 360
+                or stem.casefold() == "taskmgr"
+                or class_name in {"cabinetwclass", "explorewclass",
+                                  "taskmanagerwindow", "ime", "msctfime ui"}
+                or window_style(hwnd, -20) & 0x80):  # GWL_EXSTYLE / WS_EX_TOOLWINDOW
+            continue
+        if (kind in ENGINE_CLASSES and eligible_game_window(stem, kind, title)
+                or (cloud_page(title) if browser_window(kind) or web_browser(stem)
+                    else game_title_keyword(title))):
+            likely.append(window)
+        else:
+            other.append(window)
+    return likely, other
+
+
+class GameWindowPreference(dict):
+    """Runtime copy of the saved choice, with a capture diagnostic snapshot."""
+    hwnd = None
+    picked_hwnd = None
+    diagnostics = None
+
+
+def preferred_game_window(windows, preferred):
+    if not preferred:
+        return None
+    keyword = game_title_keyword(preferred["title"]) if browser_window(preferred["class"]) else ""
+    picked = getattr(preferred, "picked_hwnd", None)
+
+    def rank(window):
+        hwnd, _, _, title, width, height = window
+        matches = (bool(LATIN_TITLE.search(title.casefold())) if keyword == "azur promilia"
+                   else bool(keyword and keyword in title.casefold()))
+        exact_pick = hwnd == picked and (matches or title == preferred["title"])
+        return matches, exact_pick, width * height
+
+    matches = (window for window in windows
+               if window[1].casefold() == preferred["exe_stem"].casefold()
+               and window[2] == preferred["class"])
+    return max(matches, key=rank, default=None)
+
+
+def find_game(preferred=None):
+    windows = list_windows()
+    selected = preferred_game_window(windows, preferred)
+    if isinstance(preferred, GameWindowPreference):
+        preferred.hwnd = selected[0] if selected else None
+    if selected is not None:
+        return selected[0]
+    candidates = []
+    front = foreground()
+    for hwnd, stem, kind, title, width, height in windows:
+        name = stem.casefold()
+        if (not eligible_game_window(stem, kind, title) or "云·" in title
+                or "cloud" in name or "stream" in name):
+            continue
+        if (is_game_name(stem) or CHANNEL_EXE.fullmatch(SHIPPING.sub("", name))
+                or (kind in ENGINE_CLASSES and "promilia" in name)
+                or game_title_fallback(title, kind, width, height)):
+            candidates.append((hwnd == front, width * height, hwnd))
     return max(candidates, default=(False, 0, None))[2]
 
 
@@ -201,6 +316,9 @@ class Capture:
         self.is_foreground = False
         self.hwnd = None
         self.next_find = 0
+        self.preferred_window = None
+        self.cloud = False
+        self.viewport = None
         self.next_calibration = 0
         self.last_good = 0
         self.client_key = None
@@ -222,13 +340,15 @@ class Capture:
             return False
         _, width, height = self.client_key
         size = f"{width}x{height}"
-        with config._SAVE_LOCK:
-            settings = config.read_settings(strict=True)
-            stored = settings.get("calibration")
-            if isinstance(stored, dict) and size in stored:
-                del stored[size]
-                config._write(settings)
-        self.calibration.pop(size, None)
+        if not self.cloud:
+            with config._SAVE_LOCK:
+                settings = config.read_settings(strict=True)
+                stored = settings.get("calibration")
+                if isinstance(stored, dict) and size in stored:
+                    del stored[size]
+                    config._write(settings)
+            self.calibration.pop(size, None)
+        self.viewport = None
         self.circle = None
         self.circle_source = "default"
         self.check_cache = False
@@ -253,7 +373,7 @@ class Capture:
             self.last_good = now
         if state == "已定位":
             self.recovery_index = 0
-            if self.circle is not None:
+            if self.circle is not None and not self.cloud:
                 _, width, height = self.client_key
                 self._save_calibration(f"{width}x{height}")
 
@@ -282,6 +402,12 @@ class Capture:
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
 
     def _calibrate(self, left, top, width, height, size, *, recover=False):
+        if self.cloud:
+            frame = self._grab(dict(left=left, top=top, width=width, height=height))
+            detection, source, self.viewport = calibrate_cloud_minimap(frame)
+            if detection is not None:
+                self._use_circle(size, detection[:3], source)
+            return
         # Give each crop a search window before switching to the next recovery mode.
         mode = self.recovery_index % 3
         if recover:
@@ -337,6 +463,8 @@ class Capture:
                 self.screen = self.screen_factory()
             result = self._grab_window(now, calibrating, defer_recovery)
         except ScreenShotError:
+            if isinstance(self.preferred_window, GameWindowPreference):
+                self.preferred_window.diagnostics = None
             try:
                 self.close()
             except ScreenShotError:
@@ -351,24 +479,31 @@ class Capture:
         return result
 
     def _grab_window(self, now, calibrating, defer_recovery):
+        preference = self.preferred_window
         if now >= self.next_find:
-            self.hwnd = find_game()
+            self.hwnd = find_game(preference)
             self.next_find = now + 1
+        cloud = bool(isinstance(preference, GameWindowPreference) and self.hwnd
+                     and preference.hwnd == self.hwnd and preference["class"] not in ENGINE_CLASSES)
         self.is_foreground = bool(self.hwnd and foreground() == self.hwnd)
         client = window_client(self.hwnd)
         if client is None:
+            if isinstance(preference, GameWindowPreference):
+                preference.diagnostics = None
             self.client_key = None
             self._window_snapshot = (self.hwnd, None, None)
             return None, "未找到游戏"
         left, top, width, height = client
         key = self.hwnd, width, height
         size = f"{width}x{height}"
-        if key != self.client_key:
+        if key != self.client_key or cloud != self.cloud:
+            self.cloud = cloud
+            self.viewport = None
             self.client_key = key
             self.last_good = now
             self.check_cache = False
             self.logged_calibration = None
-            cached = self.calibration.get(size)
+            cached = None if cloud else self.calibration.get(size)
             self.circle = None
             self.circle_source = "default"
             self.recovery_index = 0
@@ -392,6 +527,15 @@ class Capture:
             self.next_calibration = now + (5 if recover else 3)
             calibrating()
             self._calibrate(*client, size, recover=recover)
+        if isinstance(preference, GameWindowPreference):
+            preference.diagnostics = ({
+                "window_type": "云游戏窗口", "viewport_rect": self.viewport,
+                "window_class": preference["class"], "window_exe_stem": preference["exe_stem"],
+                "window_title": preference["title"],
+            } if cloud else None)
+        if cloud and self.circle is None:
+            self._window_snapshot = (self.hwnd, client, None)
+            return None, "小地图不可见"
         roi, padding = capture_roi(*client, self.circle)
         screen_roi = tuple(roi[k] for k in ("left", "top", "width", "height")) if roi else None
         self._window_snapshot = (self.hwnd, client, screen_roi)

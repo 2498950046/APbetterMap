@@ -26,7 +26,7 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
-from bsm.mount import MountMonitor, detect_mount_state
+from bsm.mount import MountMonitor, detect_mobile_mount_state, detect_mount_state
 from bsm.poi import FILES, POIIndex
 from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -99,6 +99,7 @@ class LiveWorker:
         self.resume_sampling = SimpleQueue()
         self.thread = None
         self.diagnostic_snapshot = None
+        self.game_window = None
         self.region = region
         self.tracking_selection = 0, region
         self.tracking_maps = None
@@ -433,6 +434,10 @@ class LiveWorker:
                 self.status("正在校准小地图")
 
             previous_key = capture.client_key
+            game_window = self.game_window
+            if capture.preferred_window is not game_window:
+                capture.preferred_window = game_window
+                capture.next_find = start
             try:
                 previous_circle = capture.circle
                 frame, capture_state = capture.grab(
@@ -531,7 +536,8 @@ class LiveWorker:
             prior = client_metadata["prior"]
             self.diagnostic_snapshot = (
                 last_frame, capture.is_foreground, tracker.visible,
-                {**client_metadata, "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
+                {**client_metadata, "game_not_found": capture_state == "未找到游戏",
+                 "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
                  "circle": capture.circle, "circle_source": capture.circle_source,
                  "prior_distance": prior_distance(capture.circle, prior) if capture.circle and prior else None,
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
@@ -642,9 +648,17 @@ class SweepSampler:
         if fix is not None:
             if recording and now >= self.next_mount:
                 self.next_mount = now + MOUNT_SAMPLE_INTERVAL
-                hud = self.capture.grab_client(mount_only=True)
-                if hud is not None:
-                    self.mount.update(detect_mount_state(hud, client[2:]))
+                viewport = getattr(self.capture, "viewport", None)
+                if getattr(self.capture, "cloud", False) is True and isinstance(viewport, tuple):
+                    # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
+                    view = self.capture.grab_client(region=tuple(viewport))
+                    state = detect_mobile_mount_state(view)
+                    if state is not None:
+                        self.mount.update(state)
+                else:
+                    hud = self.capture.grab_client(mount_only=True)
+                    if hud is not None:
+                        self.mount.update(detect_mount_state(hud, client[2:]))
             self.catch.reset()
             self.anchor = now, fix
             if recording:

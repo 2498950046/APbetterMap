@@ -64,7 +64,7 @@ def defaults():
             **dict.fromkeys(REGION_LAYER_KEYS, True),
             "collapsed": False, "hide_done": False, "theme": "dark", "game_icons": True,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
-            "main_topmost": False, "main_opacity": MAIN_OPACITY_MAX,
+            "main_topmost": False, "main_opacity": MAIN_OPACITY_MAX, "game_window": None,
             "sweep": sweep_defaults(), "explore_day": "", "explored": {},
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
@@ -280,6 +280,13 @@ def sanitize(raw):
     data = defaults()
     if not isinstance(raw, dict):
         return data
+    window = raw.get("game_window")
+    if isinstance(window, dict):
+        stem, kind, title = (window.get(key) for key in ("exe_stem", "class", "title"))
+        if (isinstance(stem, str) and 0 < len(stem) <= 255 and not re.search(r'[\\/:\x00]', stem)
+                and isinstance(kind, str) and 0 < len(kind) <= 255
+                and isinstance(title, str)):
+            data["game_window"] = {"exe_stem": stem, "class": kind, "title": title[:511]}
     raw_sweep = raw.get("sweep")
     sweep = data["sweep"] = _clean_sweep(raw_sweep)
     if isinstance(raw.get("explore_paused"), bool):
