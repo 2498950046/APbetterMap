@@ -1,5 +1,7 @@
 """本地用户数据：原子保存、自动备份、损坏恢复、字段校验，以及进度导出 / 导入。"""
 from datetime import datetime, timedelta, timezone
+import base64
+import binascii
 import json
 import logging
 import math
@@ -8,11 +10,14 @@ import re
 from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
+from urllib.parse import urlsplit
 import uuid
+import zlib
 
 from . import fsutil
 from .mapdata import REGIONS, ROOT, SIZE
 from .explore import DEFAULT_SCAN_METERS, PACKED_SIZE, ExploreGrid, clamp_scan_meters
+from .regions import _asset_root
 from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
@@ -69,7 +74,7 @@ def defaults():
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
-            "drawings": {}}
+            "drawings": {}, "shown_presets": {}}
 
 
 def _number(value):
@@ -105,13 +110,21 @@ def _clean_markers(raw):
 DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
 MAX_STROKES, MAX_POINTS = 300, 3000
 ROUTE_LIMIT_NOTICE = f"本图路线已满 {MAX_STROKES} 条，请先删除一些"
-ROUTE_APP, ROUTE_KIND, ROUTE_VERSION = "APbetterMap", "route", 1
+ROUTE_APP, ROUTE_KIND, ROUTE_VERSION = "APbetterMap", "route", 2
 ROUTE_EXTENSION = ".apbroute.json"
 ROUTE_FILE_LIMIT = 2 * 1024 * 1024
 STROKE_ID_LIMIT = 40
+ROUTE_LABEL_LIMIT = 8
+ROUTE_TEXT_LIMITS = {"name": 100, "author": 100, "description": 1000}
+ROUTE_SOURCE_LIMIT = 2048
+SHARE_PREFIX = "APBR1:"
+SHARE_LIMIT = 950
+SHARE_EPSILONS = (0, 2, 4, 8, 12, 16, 24, 32)  # 画布像素；32 ≈ 地图宽度 0.4%
+ROUTE_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
-def _clean_drawings(raw, *, strict=False):
+def _clean_drawings(raw, *, strict=False, route_colors=False):
     if not isinstance(raw, dict):
         if strict:
             raise ValueError("路线数据格式不正确")
@@ -144,44 +157,221 @@ def _clean_drawings(raw, *, strict=False):
                                    if isinstance(pt, (list, tuple)) and len(pt) == 2
                                    and _number(pt[0]) and _number(pt[1]))]
             if len(points) >= 2:
-                color = stroke.get("color") if stroke.get("color") in DRAW_COLORS else DRAW_COLORS[0]
-                kept.append({"id": stroke["id"][:STROKE_ID_LIMIT], "color": color, "points": points})
+                color = stroke.get("color")
+                valid_hex = isinstance(color, str) and ROUTE_COLOR.fullmatch(color)
+                if route_colors and not valid_hex:
+                    raise ValueError("路线颜色无效")
+                if not valid_hex or (strict and not route_colors and color not in DRAW_COLORS):
+                    color = DRAW_COLORS[0]
+                clean = {"id": stroke["id"][:STROKE_ID_LIMIT], "color": color, "points": points}
+                if label := _route_text(stroke.get("label"), ROUTE_LABEL_LIMIT):
+                    clean["label"] = label
+                kept.append(clean)
             else:
                 logging.warning("忽略区域 %s 的无效路线", region)
         result[region] = kept
     return result
 
 
-def read_route_file(path):
+def _route_text(value, limit):
+    return SURROGATE.sub("", value[:limit]).strip() if isinstance(value, str) else ""
+
+
+def validate_route(raw):
+    if (not isinstance(raw, dict) or raw.get("app") != ROUTE_APP or raw.get("kind") != ROUTE_KIND
+            or type(raw.get("version")) is not int or raw["version"] not in (1, ROUTE_VERSION)
+            or not isinstance(raw.get("region"), str)):
+        raise ValueError("路线文件的格式或版本不支持")
+    region = raw["region"]
+    strokes = _clean_drawings({region: raw.get("strokes")}, strict=True,
+                              route_colors=raw["version"] == ROUTE_VERSION)[region]
+    route = {"app": ROUTE_APP, "kind": ROUTE_KIND, "version": raw["version"],
+             "region": region, "strokes": strokes}
+    if raw["version"] == ROUTE_VERSION:
+        for key, limit in ROUTE_TEXT_LIMITS.items():
+            if value := _route_text(raw.get(key), limit):
+                route[key] = value
+        source = raw.get("source", "")
+        if source != "":
+            if (not isinstance(source, str) or len(source) > ROUTE_SOURCE_LIMIT or SURROGATE.search(source)
+                    or any(ch.isspace() or ord(ch) < 32 for ch in source) or "\\" in source):
+                raise ValueError("路线来源须为 HTTPS 链接")
+            url = urlsplit(source)
+            if url.scheme != "https" or not url.hostname or url.username is not None:
+                raise ValueError("路线来源须为 HTTPS 链接")
+            route["source"] = source
+    return route
+
+
+def _read_route_bytes(path, limit):
     with Path(path).open("rb") as file:
-        content = file.read(ROUTE_FILE_LIMIT + 1)
-    if len(content) > ROUTE_FILE_LIMIT:
-        raise ValueError("路线文件超过 2 MB")
+        content = file.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("路线文件超过大小上限")
+    return content
+
+
+def _read_route_json(path):
+    content = _read_route_bytes(path, ROUTE_FILE_LIMIT)
     try:
-        raw = json.loads(content.decode("utf-8-sig"))
+        return json.loads(content.decode("utf-8-sig"))
     except (ValueError, RecursionError) as error:
         raise ValueError("文件不是有效的 UTF-8 JSON") from error
-    if isinstance(raw, dict) and type(raw.get("version")) is int:
-        if raw["version"] == ROUTE_VERSION:
-            if raw.get("app") == ROUTE_APP and raw.get("kind") == ROUTE_KIND:
-                region = raw.get("region")
-                if isinstance(region, str):
-                    return _clean_drawings({region: raw.get("strokes")}, strict=True)
-            if raw.get("kind") == EXPORT_KIND:
-                return _clean_drawings(raw.get("drawings", {}), strict=True)
-    raise ValueError("路线或进度文件的格式或版本不受支持")
 
 
-def write_route_file(path, region, strokes):
-    strokes = _clean_drawings({region: strokes})[region]
-    if len(strokes) > MAX_STROKES:
-        raise ValueError("路线条数超出上限")
-    payload = {"app": ROUTE_APP, "kind": ROUTE_KIND, "version": ROUTE_VERSION,
-               "region": region, "strokes": strokes}
-    content = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+def read_route_file(path):
+    if Path(path).suffix.lower() == ".txt":
+        return decode_share_code(_read_route_bytes(path, ROUTE_FILE_LIMIT).decode("utf-8-sig"))
+    raw = _read_route_json(path)
+    if isinstance(raw, dict) and raw.get("kind") == EXPORT_KIND and type(raw.get("version")) is int and raw["version"] == 1:
+        return _clean_drawings(raw.get("drawings", {}), strict=True)
+    route = validate_route(raw)
+    return {route["region"]: route["strokes"]}
+
+
+def _route_payload(region, strokes, metadata):
+    return validate_route(dict(metadata, app=ROUTE_APP, kind=ROUTE_KIND,
+                               version=ROUTE_VERSION, region=region, strokes=strokes))
+
+
+def _route_json(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def write_route_file(path, region, strokes, **metadata):
+    route = _route_payload(region, strokes, metadata)
+    route.setdefault("name", "")
+    route.setdefault("author", "")
+    content = _route_json(route)
     if len(content) > ROUTE_FILE_LIMIT:
         raise ValueError("路线文件超过 2 MB")
     Path(path).write_bytes(content)
+
+
+def load_route_presets(asset_root=None):
+    directory = (Path(asset_root) if asset_root is not None else _asset_root()) / "routes"
+    presets = {}
+    for path in sorted(directory.glob(f"*{ROUTE_EXTENSION}")):
+        try:
+            route = validate_route(_read_route_json(path))
+            if route["version"] != ROUTE_VERSION or not route.get("name") or not route.get("author"):
+                raise ValueError("预设路线需要 v2 格式、名称和作者")
+        except (OSError, ValueError) as error:
+            logging.warning("跳过预设路线 %s：%s", path.name, error)
+            continue
+        presets[path.name[:-len(ROUTE_EXTENSION)]] = route
+    return presets
+
+
+def shown_route_presets(presets, data, region):
+    return tuple(presets[pid] for pid in data.get("shown_presets", {}).get(region, ())
+                 if pid in presets and presets[pid]["region"] == region)
+
+
+def toggle_route_preset(data, region, preset_id):
+    visible = data["shown_presets"].setdefault(region, [])
+    if preset_id in visible:
+        visible.remove(preset_id)
+    else:
+        visible.append(preset_id)
+
+
+def copy_preset_strokes(current, preset):
+    strokes = preset["strokes"]
+    count = max(0, MAX_STROKES - len(current))
+    return [dict(stroke, id=uuid.uuid4().hex, points=[list(pt) for pt in stroke["points"]])
+            for stroke in strokes[:count]]
+
+
+def _simplify_route_points(points, epsilon):
+    if not epsilon or len(points) < 3:
+        return points
+    keep = {0, len(points) - 1}
+    pending = [(0, len(points) - 1)]
+    while pending:
+        start, end = pending.pop()
+        x, y = points[start]
+        dx, dy = points[end][0] - x, points[end][1] - y
+        length = dx * dx + dy * dy
+        farthest, distance = None, epsilon * epsilon
+        for index in range(start + 1, end):
+            px, py = points[index][0] - x, points[index][1] - y
+            t = max(0, min(1, (px * dx + py * dy) / length)) if length else 0
+            error = (px - t * dx) ** 2 + (py - t * dy) ** 2
+            if error > distance:
+                farthest, distance = index, error
+        if farthest is not None:
+            keep.add(farthest)
+            pending.extend(((start, farthest), (farthest, end)))
+    return [points[index] for index in sorted(keep)]
+
+
+def _delta_points(points):
+    x = y = 0
+    deltas = []
+    for nx, ny in points:
+        deltas.append([nx - x, ny - y])
+        x, y = nx, ny
+    return deltas
+
+
+def encode_share_code(region, strokes, **metadata):
+    route = _route_payload(region, strokes, metadata)
+    # 分享码不带笔画 id（每条 32 字符），导入时按内容生成稳定 id。
+    rounded = [{key: value for key, value in stroke.items() if key != "id"}
+               | {"points": [(round(x), round(y)) for x, y in stroke["points"]]}
+               for stroke in route["strokes"]]
+    for epsilon in SHARE_EPSILONS:
+        route["strokes"] = [dict(stroke, points=_delta_points(_simplify_route_points(stroke["points"], epsilon)))
+                            for stroke in rounded]
+        content = _route_json(route)
+        if len(content) > ROUTE_FILE_LIMIT:
+            continue
+        packed = zlib.compress(content, level=9)
+        code = SHARE_PREFIX + base64.urlsafe_b64encode(packed).decode("ascii").rstrip("=")
+        if len(code) <= SHARE_LIMIT:
+            return code
+    raise ValueError("路线太长，请用导出文件分享")
+
+
+def decode_share_code(text):
+    code = text.strip()
+    try:
+        if len(code) > SHARE_LIMIT or not code.startswith(SHARE_PREFIX):
+            raise ValueError
+        token = code[len(SHARE_PREFIX):]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise ValueError
+        packed = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        decoder = zlib.decompressobj()
+        content = decoder.decompress(packed, ROUTE_FILE_LIMIT + 1)
+        if len(content) > ROUTE_FILE_LIMIT or not decoder.eof or decoder.unused_data:
+            raise ValueError
+        route = json.loads(content.decode("utf-8"))
+        if (not isinstance(route, dict) or route.get("version") != ROUTE_VERSION
+                or not isinstance(route.get("strokes"), list) or len(route["strokes"]) > MAX_STROKES):
+            raise ValueError
+        for stroke in route["strokes"]:
+            if (not isinstance(stroke, dict) or not isinstance(stroke.get("points"), list)
+                    or not 2 <= len(stroke["points"]) <= MAX_POINTS):
+                raise ValueError
+            points = []
+            x = y = 0
+            for pt in stroke["points"]:
+                if not isinstance(pt, list) or len(pt) != 2 or any(type(v) is not int for v in pt):
+                    raise ValueError
+                x, y = x + pt[0], y + pt[1]
+                if not (0 <= x <= SIZE and 0 <= y <= SIZE):
+                    raise ValueError
+                points.append([x, y])
+            stroke["points"] = points
+            if "id" not in stroke:
+                identity = json.dumps(stroke, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                stroke["id"] = uuid.uuid5(uuid.NAMESPACE_URL, SHARE_PREFIX + identity).hex
+        valid = validate_route(route)
+        return {valid["region"]: valid["strokes"]}
+    except (ValueError, binascii.Error, zlib.error, RecursionError) as error:
+        raise ValueError("无效的路线分享码") from error
 
 
 def merge_route_strokes(current, incoming):
@@ -343,6 +533,12 @@ def sanitize(raw):
         target["done_hotkey"] = combo if combo != target["hotkey"] else (
             DEFAULT_OVERLAY_KEY if target["hotkey"] == DEFAULT_DONE_KEY else DEFAULT_DONE_KEY)
     data["drawings"] = _clean_drawings(raw.get("drawings"))
+    shown = raw.get("shown_presets")
+    if isinstance(shown, dict):
+        data["shown_presets"] = {
+            region: list(dict.fromkeys(pid for pid in ids if isinstance(pid, str) and pid))
+            for region, ids in shown.items() if region in REGIONS and isinstance(ids, list)
+        }
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):
         for view in ("main", "overlay"):

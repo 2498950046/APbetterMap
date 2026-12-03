@@ -496,6 +496,85 @@ $("sweepClear").onclick = () => {
   }
 };
 
+const PRESET_ALPHA = .85, PRESET_LINE_WIDTH = 2, PRESET_SPACING = 120;
+const PRESET_ARROW_SIZE = 5, PRESET_START_RADIUS = 9, PRESET_END_RADIUS = 4, PRESET_MARGIN = 72;
+let presetViewport, presetView;
+function drawPresets() {
+  const presets = sweep?.presets;
+  if (!presets?.length) return;
+  const margin = PRESET_MARGIN;
+  const old = presetView;
+  let dx = old ? (old.cx - cx) * zoom : 0, dy = old ? (old.cy - cy) * zoom : 0;
+  if (!old || old.presets !== presets || old.zoom !== zoom || old.width !== width ||
+      old.height !== height || old.dpr !== dpr || Math.max(Math.abs(dx), Math.abs(dy)) > margin - 2) {
+    presetViewport ||= document.createElement("canvas");
+    presetViewport.width = Math.ceil((width + 2 * margin) * dpr);
+    presetViewport.height = Math.ceil((height + 2 * margin) * dpr);
+    const route = presetViewport.getContext("2d");
+    route.setTransform(dpr, 0, 0, dpr, margin * dpr, margin * dpr);
+    route.lineWidth = PRESET_LINE_WIDTH;
+    route.lineJoin = "round";
+    route.lineCap = "round";
+    route.font = "11px sans-serif";
+    route.textAlign = "center";
+    route.textBaseline = "middle";
+    for (const preset of presets) {
+      for (const [index, stroke] of preset.strokes.entries()) {
+        const points = stroke.points.map(([x, y]) => screen(x, y));
+        const [sx, sy] = points[0], [ex, ey] = points.at(-1);
+        route.strokeStyle = route.fillStyle = stroke.color;
+        route.beginPath();
+        route.moveTo(sx, sy);
+        for (const [x, y] of points) route.lineTo(x, y);
+        route.stroke();
+        route.beginPath();
+        let untilArrow = PRESET_SPACING;
+        for (let i = 1; i < points.length; i++) {
+          const [x, y] = points[i - 1], [nx, ny] = points[i];
+          const dx = nx - x, dy = ny - y, length = Math.hypot(dx, dy);
+          if (length < untilArrow) {
+            untilArrow -= length;
+            continue;
+          }
+          const ux = dx / length, uy = dy / length, size = PRESET_ARROW_SIZE;
+          const [axis, unit, extent] = Math.abs(ux) >= Math.abs(uy) ? [x, ux, width] : [y, uy, height];
+          const a = (-margin - size - axis) / unit, b = (extent + margin + size - axis) / unit;
+          const first = Math.max(0, Math.ceil((Math.min(a, b) - untilArrow) / PRESET_SPACING));
+          const last = Math.floor((Math.min(length, Math.max(a, b)) - untilArrow) / PRESET_SPACING);
+          for (let step = first; step <= last; step++) {
+            const offset = untilArrow + step * PRESET_SPACING;
+            const px = x + ux * offset, py = y + uy * offset;
+            if (px < -margin || py < -margin || px > width + margin || py > height + margin) continue;
+            const bx = px - ux * size, by = py - uy * size;
+            route.moveTo(bx - uy * size, by + ux * size);
+            route.lineTo(px, py);
+            route.lineTo(bx + uy * size, by - ux * size);
+          }
+          untilArrow = PRESET_SPACING - (length - untilArrow) % PRESET_SPACING;
+        }
+        route.stroke();
+        route.beginPath();
+        route.arc(ex, ey, PRESET_END_RADIUS, 0, 2 * Math.PI);
+        route.stroke();
+        const label = stroke.label || String(index + 1);
+        const radius = Math.max(PRESET_START_RADIUS, route.measureText(label).width / 2 + 3);
+        route.beginPath();
+        route.arc(sx, sy, radius, 0, 2 * Math.PI);
+        route.fill();
+        route.fillStyle = "#10151F";
+        route.fillText(label, sx, sy);
+      }
+    }
+    presetView = {presets, zoom, width, height, dpr, cx, cy};
+    dx = dy = 0;
+  }
+  ctx.save();
+  ctx.globalAlpha = PRESET_ALPHA;
+  ctx.drawImage(presetViewport, dx - margin, dy - margin,
+                presetViewport.width / dpr, presetViewport.height / dpr);
+  ctx.restore();
+}
+
 function drawSweep() {
   if (!sweep) return;
   if (sweep.visible && coverage && state.map_ready) {
@@ -1048,6 +1127,7 @@ function frame(now) {
       drawSpawnLayer();
       drawRegions();
       drawSweep();
+      drawPresets();
       drawPins();
       drawCatches();
       drawPlayer(marker);

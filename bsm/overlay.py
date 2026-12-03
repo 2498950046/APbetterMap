@@ -13,7 +13,8 @@ from PIL import Image, ImageDraw, ImageTk
 from . import capture
 from .hotkey import hotkey_hint
 from .mapdata import REGIONS
-from .render import LEGACY_PIN_STYLE, SpawnViewport, pin, player_marker, screen_point, viewport_image
+from .render import (LEGACY_PIN_STYLE, PresetOverlayViewport, SpawnViewport, pin,
+                     player_marker, screen_point, viewport_image)
 from .theme import C
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
@@ -89,6 +90,8 @@ class OverlayWindow:
         self.master, self.settings, self.changed = master, settings, changed
         self.editing = self.shown = False
         self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
+        self.presets = lambda region: ()
+        self.preset_viewport = PresetOverlayViewport()
         self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
         self.coverage = lambda region: (None, None)
         self.spawn = lambda region: (None, None)
@@ -423,6 +426,7 @@ class OverlayWindow:
                 if crop:
                     image, x, y = crop
                     self.base.paste(image, (x, y))
+                self.preset_viewport.composite(self.base, self.presets(region), center, zoom)
                 draw_lines(self.base, self.lines(region), center, zoom, width, height)
                 painter = ImageDraw.Draw(self.base)
                 for entry in self.catches(region):

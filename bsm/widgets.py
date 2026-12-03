@@ -319,7 +319,7 @@ class DarkList(ttk.Frame):
 class Segmented(tk.Canvas):
     """深色分段选择器：区域切换、侧栏页签共用。"""
 
-    def __init__(self, parent, options, command, value=None, height=None, background=None):
+    def __init__(self, parent, options, command, value=None, height=None, background=None, shrink=False):
         height = height or round(px(30))
         super().__init__(parent, background=background or C.PANEL, highlightthickness=0, height=height,
                          cursor="hand2")
@@ -332,15 +332,23 @@ class Segmented(tk.Canvas):
         self.bold = font.Font(self, font=(FONT[0], FONT[1], "bold"))
         widths = [self.bold.measure(label) + round(px(26)) for _, label in self.options]
         self.natural = sum(widths) + 6
-        self.configure(width=self.natural)
+        # shrink=True：跟随父容器宽度，空间不够时均匀压缩留白（文字不缩），不会把最后一项挤出去。
+        self.shrink = shrink
+        self.configure(width=1 if shrink else self.natural)
         self.bind("<Configure>", lambda _: self.paint())
         self.bind("<Motion>", self.motion)
         self.bind("<Leave>", lambda _: self.set_hover(None))
         self.bind("<Button-1>", self.click)
 
     def slots(self):
-        width = max(self.winfo_width(), self.natural)
-        weights = [self.bold.measure(label) + round(px(26)) for _, label in self.options]
+        actual = self.winfo_width()
+        width = actual if self.shrink and actual > 1 else max(actual, self.natural)
+        texts = [self.bold.measure(label) for _, label in self.options]
+        if width < self.natural:
+            pad = max(0, (width - 6 - sum(texts)) / len(texts))
+            weights = [text + pad for text in texts]
+        else:
+            weights = [text + round(px(26)) for text in texts]
         scale = (width - 6) / sum(weights)
         x, result = 3, []
         for weight in weights:

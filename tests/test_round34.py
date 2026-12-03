@@ -62,8 +62,8 @@ class RouteShareTests(unittest.TestCase):
         self.assertEqual(self.save_dialog.call_args.kwargs["initialfile"],
                          f"{REGIONS['xysg']}路线.apbroute.json")
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")),
-                         {"app": "APbetterMap", "kind": "route", "version": 1,
-                          "region": "xysg", "strokes": expected})
+                         {"app": "APbetterMap", "kind": "route", "version": 2,
+                          "region": "xysg", "name": "", "author": "", "strokes": expected})
         self.window = self.make_window("empty.json")
         self.window.import_route()
         self.assertEqual(self.window.drawings(), expected)

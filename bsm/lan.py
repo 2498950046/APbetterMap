@@ -519,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = dict(self.lan.sweep_data.get(region, {
                     "enabled": True, "visible": True, "show_spawn_range": False, "spawn_key": None,
                     "day": "", "coverage_key": None, "can_undo_clear": False, "area_fraction": None, "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
-                    "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
+                    "presets": [], "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
                 }))
                 version = self.lan.sweep_version
             data["version"] = version

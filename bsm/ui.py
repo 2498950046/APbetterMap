@@ -27,15 +27,16 @@ from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
 from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
                      clear_region_render_cache,
-                     pin, player_marker, scale_pill, screen_point, viewport_image)
+                     pin, player_marker, preset_route_layer, scale_pill, screen_point, viewport_image)
 from .imageio import imread_any
 from .explore import SCAN_METERS_STEP
 from .sweep import (SPAWN_RANGE_METERS, SweepTracker, catch_image_path, delete_catch_image,
                     save_catch_image, spawn_layer)
 from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACITY_STEP,
-                    MAX_STROKES, REGION_LAYER_KEYS, ROUTE_EXTENSION, ROUTE_LIMIT_NOTICE, UserStore,
+                    MAX_POINTS, MAX_STROKES, REGION_LAYER_KEYS, ROUTE_EXTENSION, ROUTE_LIMIT_NOTICE, UserStore,
                     clamp_main_opacity, clamp_sweep_radius, merge_route_strokes, overlay_defaults,
-                    read_route_file, write_route_file)
+                    copy_preset_strokes, decode_share_code, encode_share_code, load_route_presets,
+                    read_route_file, shown_route_presets, toggle_route_preset, write_route_file)
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
@@ -45,7 +46,9 @@ from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, l
 CHOICES = {"auto": "自动", **REGIONS}
 TRAIL_COLORS = ("#5B4A35", "#7D6440", "#A2814B", "#C9A15A", "#EBC57A")
 UNCOVERED_MAX_ZOOM = .2
-TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"), ("sweep", "刷奇波"))
+PRESET_VIEW_MARGIN = 72
+SHARE_POLL_MS = 40
+TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"), ("sweep", "刷奇波"), ("routes", "路线"))
 CATCH_CATEGORY = "特殊奇波"
 ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责声明"
 GAME_ICON_CREDIT = "游戏图标：素素地图 lsxy.susudesu.com（CC BY-NC 4.0；游戏图片版权归上海蛮啾）"
@@ -108,6 +111,9 @@ class MapWindow:
         self.root, self.settings, self.worker = root, settings, worker
         set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
+        self.route_presets = load_route_presets()
+        self.preset_ui_key = self.preset_map_cache = None
+        self.route_share_card = self.route_share_job = None
         saved_window = self.store.data.get("game_window")
         self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
         self.game_missing_since = None
@@ -134,6 +140,7 @@ class MapWindow:
         self.special_kibo_buttons = {}
         self.special_kibo_until = 0
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
+        self.overlay.presets = self.shown_presets
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay.coverage = self.explore_view
         self.overlay.spawn = self.spawn_view
@@ -390,7 +397,7 @@ class MapWindow:
             self.start_lan(show_card=False)
 
     def build_sidebar(self):
-        self.tab_bar = Segmented(self.sidebar, TABS, self.show_tab, "layers")
+        self.tab_bar = Segmented(self.sidebar, TABS, self.show_tab, "layers", shrink=True)
         self.tab_bar.pack(fill="x", pady=(0, 8))
         self.pages = ttk.Frame(self.sidebar)
         self.pages.pack(fill="both", expand=True)
@@ -403,6 +410,9 @@ class MapWindow:
         self.sweep_tab = ttk.Frame(self.pages)
         self.tab_frames["sweep"] = self.sweep_tab
         self.build_sweep_tab()
+        self.routes_tab = ttk.Frame(self.pages)
+        self.tab_frames["routes"] = self.routes_tab
+        self.build_routes_tab()
         self.current_tab = None
 
         self.hide_done = tk.BooleanVar(value=self.store.data["hide_done"])
@@ -492,6 +502,8 @@ class MapWindow:
         self.tab_bar.set(key)
         if key == "sweep":
             self.refresh_sweep_ui()
+        elif key == "routes":
+            self.refresh_routes_ui()
         self.request_draw()
 
     def build_sweep_tab(self):
@@ -529,6 +541,94 @@ class MapWindow:
             Pill(manual, lambda p=prefix, f=shiny: self.manual_catch(p, f), label,
                  compact=True).pack(side="left", padx=(0, 4))
         self.sweep_list = self.make_list(tab)
+
+    def build_routes_tab(self):
+        """「路线」页：我的路线（画线、导入导出、分享码）+ 预设路线。"""
+        tab = self.routes_tab
+        ttk.Label(tab, text="我的路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        self.my_routes_info = ttk.Label(tab, style="Muted.TLabel", wraplength=250)
+        self.my_routes_info.pack(anchor="w", pady=(0, 4))
+        for buttons in (((self.toggle_draw_mode, "画线 / 编辑"), (self.import_route, "导入路线"),
+                         (self.export_route, "导出路线")),
+                        ((self.copy_route_share_code, "复制分享码"), (self.paste_route_share_code, "粘贴分享码"))):
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(0, 4))
+            for command, label in buttons:
+                Pill(row, command, label, compact=True).pack(side="left", padx=(0, 4))
+        ttk.Label(tab, text="分享码可直接发到 B 站评论；路线太长时用「导出路线」发文件",
+                  style="Muted.TLabel", wraplength=250).pack(anchor="w", pady=(0, 8))
+        ttk.Label(tab, text="预设路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(tab, text="点名称显示 / 隐藏，可同时开多条", style="Muted.TLabel",
+                  wraplength=250).pack(anchor="w")
+        self.preset_rows = ttk.Frame(tab)
+        self.preset_rows.pack(fill="x", pady=(2, 4))
+
+    def refresh_routes_ui(self):
+        count = len(self.store.data["drawings"].get(self.region, ()))
+        self.my_routes_info.configure(
+            text=f"本图 {count} 条" if count else "本图还没有路线")
+        self.refresh_preset_rows()
+
+    def shown_presets(self, region):
+        return shown_route_presets(getattr(self, "route_presets", {}), self.store.data, region)
+
+    def refresh_preset_rows(self):
+        shown = tuple(self.store.data["shown_presets"].get(self.region, ()))
+        key = self.region, shown
+        if key == self.preset_ui_key:
+            return
+        self.preset_ui_key = key
+        for widget in self.preset_rows.winfo_children():
+            widget.destroy()
+        available = [(pid, route) for pid, route in self.route_presets.items()
+                     if route["region"] == self.region]
+        if not available:
+            ttk.Label(self.preset_rows, text="暂无预设路线", style="Muted.TLabel").pack(anchor="w")
+        for pid, route in available:
+            row = ttk.Frame(self.preset_rows)
+            row.pack(fill="x", pady=2)
+            name = ("✓ " if pid in shown else "") + route["name"]
+            title = ttk.Label(row, text=name, font=("Microsoft YaHei UI", 10, "bold"),
+                              cursor="hand2", wraplength=250, takefocus=True)
+            title.pack(anchor="w")
+            detail = ttk.Label(row, text=f"{route['author']} · {len(route['strokes'])} 条",
+                               style="Muted.TLabel", cursor="hand2", wraplength=250)
+            detail.pack(anchor="w")
+            for widget in (row, title, detail):
+                widget.bind("<Button-1>", lambda _, value=pid: self.toggle_preset(value))
+            title.bind("<Return>", lambda _, value=pid: self.toggle_preset(value))
+            if pid not in shown:
+                continue
+            if description := route.get("description"):
+                ttk.Label(row, text=description, style="Muted.TLabel", wraplength=250,
+                          justify="left").pack(anchor="w", pady=(2, 0))
+            actions = ttk.Frame(row)
+            actions.pack(fill="x", pady=(2, 4))
+            Pill(actions, lambda value=route: self.copy_preset_to_mine(value),
+                 "复制到我的路线", compact=True).pack(side="left")
+            if source := route.get("source"):
+                Pill(actions, lambda url=source: webbrowser.open(url), "来源",
+                     compact=True).pack(side="left", padx=4)
+
+    def toggle_preset(self, preset_id):
+        toggle_route_preset(self.store.data, self.region, preset_id)
+        self.refresh_preset_rows()
+        self.sweep_lan_key = None
+        self.preset_map_cache = None
+        self.drawings_changed()
+
+    def copy_preset_to_mine(self, preset):
+        region = preset["region"]
+        current = self.drawings(region)
+        added = copy_preset_strokes(current, preset)
+        if added:
+            current.extend(added)
+            self.drawing_undo.append(("import", region, {region: {stroke["id"] for stroke in added}}))
+            self.drawings_changed()
+        notice = f"已复制 {len(added)} 条"
+        if blocked := len(preset["strokes"]) - len(added):
+            notice += f"，{blocked} 条因上限未复制"
+        self.status.set(notice)
 
     def sync_sweep_worker(self):
         flag = getattr(self.worker, "sweep_active", None)
@@ -2441,6 +2541,7 @@ class MapWindow:
             coverage_key = self.lan.publish_explore(region, grid.version, grid.cells, C.EXPLORED)
             self.lan.publish_sweep(region, dict(
                 show_spawn_range=show_spawn, spawn_key=spawn_key,
+                presets=self.shown_presets(region),
                 enabled=self.sweep.enabled, visible=self.sweep.visible, catch_color=C.ACCENT,
                 coverage_key=coverage_key, can_undo_clear=self.sweep.can_undo_clear(region),
                 day=self.sweep.day,
@@ -3002,6 +3103,9 @@ class MapWindow:
             if self.current_tab == "sweep" and now >= self.sweep_list_next:
                 self.sweep_list_next = now + 1
                 self.refresh_sweep_ui()
+            elif self.current_tab == "routes" and now >= self.sweep_list_next:
+                self.sweep_list_next = now + 1
+                self.refresh_routes_ui()
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -3114,6 +3218,7 @@ class MapWindow:
             c.tag_raise(self.tooltip)
 
         if changed_view or self.drawings_dirty:
+            self.draw_presets(width, height, zoom)
             self.draw_drawings(screen)
         self.draw_trail(screen)
         if self.done_flash and self.done_flash[0] == self.region:
@@ -3170,7 +3275,7 @@ class MapWindow:
     def import_route(self):
         path = filedialog.askopenfilename(
             parent=self.root, title="导入路线",
-            filetypes=[("路线文件", f"*{ROUTE_EXTENSION}"), ("JSON 文件", "*.json")])
+            filetypes=[("路线文件", f"*{ROUTE_EXTENSION}"), ("JSON 文件", "*.json"), ("分享码文本", "*.txt")])
         if not path:
             return
         try:
@@ -3181,6 +3286,9 @@ class MapWindow:
         except ValueError as error:
             self.status.set(f"导入路线失败：{error}")
             return
+        self.import_route_strokes(incoming)
+
+    def import_route_strokes(self, incoming):
         incoming = {region: strokes for region, strokes in incoming.items() if strokes}
         if len(incoming) == 1 and self.region not in incoming:
             region = next(iter(incoming))
@@ -3211,6 +3319,107 @@ class MapWindow:
             notice += f"，{duplicates} 条重复"
         self.status.set(notice)
 
+    def copy_route_share_code(self):
+        if self.route_share_job is not None:
+            return
+        region = self.region
+        strokes = self.drawings(region)
+        if not strokes:
+            self.status.set("本图没有可分享的路线")
+            return
+        if sum(len(stroke["points"]) for stroke in strokes) <= MAX_POINTS:
+            try:
+                self.write_route_clipboard(encode_share_code(region, strokes))
+            except ValueError as error:
+                self.status.set(str(error))
+            return
+        # Existing strokes are immutable after being added; only the drawing list changes.
+        snapshot = list(strokes)
+        future = self.route_share_job = Future()
+
+        def encode():
+            try:
+                future.set_result(encode_share_code(region, snapshot))
+            except Exception as error:
+                future.set_exception(error)
+
+        Thread(target=encode, name="生成路线分享码", daemon=True).start()
+        self.status.set("正在生成路线分享码…")
+        self.root.after(SHARE_POLL_MS, self.finish_route_share_code)
+
+    def finish_route_share_code(self):
+        future = self.route_share_job
+        if not future.done():
+            self.root.after(SHARE_POLL_MS, self.finish_route_share_code)
+            return
+        self.route_share_job = None
+        try:
+            self.write_route_clipboard(future.result())
+        except ValueError as error:
+            self.status.set(str(error))
+        except Exception:
+            logging.exception("生成路线分享码失败")
+            self.status.set("生成路线分享码失败")
+
+    def write_route_clipboard(self, code):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+        except tk.TclError:
+            self.status.set("无法写入剪贴板")
+        else:
+            self.status.set("已复制路线分享码")
+
+    def paste_route_share_code(self):
+        try:
+            incoming = decode_share_code(self.root.clipboard_get())
+        except (tk.TclError, ValueError):
+            self.show_route_share_card()
+        else:
+            self.close_route_share_card()
+            self.import_route_strokes(incoming)
+
+    def show_route_share_card(self):
+        if self.route_share_card is not None:
+            self.route_share_entry.focus_set()
+            return
+        card = self.route_share_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
+                                                highlightthickness=1, padx=10, pady=8)
+        ttk.Label(card, text="粘贴路线分享码", background=C.PANEL,
+                  font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        entry = self.route_share_entry = ttk.Entry(card, width=32)
+        entry.pack(fill="x", pady=5)
+        hint = ttk.Label(card, style="Muted.TLabel", background=C.PANEL)
+        hint.pack(anchor="w")
+
+        def submit(_event=None):
+            try:
+                incoming = decode_share_code(entry.get())
+            except ValueError as error:
+                hint.configure(text=str(error))
+            else:
+                self.close_route_share_card()
+                self.import_route_strokes(incoming)
+            return "break"
+
+        footer = tk.Frame(card, bg=C.PANEL)
+        footer.pack(fill="x")
+        Pill(footer, submit, "导入", compact=True, background=C.PANEL).pack(side="left")
+        Pill(footer, self.close_route_share_card, "关闭", compact=True,
+             background=C.PANEL).pack(side="right")
+        entry.bind("<Return>", submit)
+        entry.bind("<Escape>", self.close_route_share_card)
+        card.place(relx=.5, rely=.5, anchor="center")
+        card.lift()
+        entry.focus_set()
+
+    def close_route_share_card(self, _event=None):
+        if self.route_share_card is not None:
+            self.route_share_card.destroy()
+            self.route_share_card = None
+            self.canvas.focus_set()
+            return "break"
+
     def toggle_draw_mode(self):
         if self.draw_mode:
             self.set_draw_mode(None)
@@ -3231,6 +3440,7 @@ class MapWindow:
             self.canvas.configure(cursor="pencil" if mode == "pen" else "X_cursor")
             self.status.set("画线模式：按住左键拖动画线，右键拖动平移，滚轮缩放；Ctrl+Z 撤销")
         else:
+            self.close_route_share_card()
             if getattr(self, "draw_palette", None) is not None:
                 self.draw_palette.place_forget()
             self.canvas.configure(cursor="")
@@ -3247,6 +3457,10 @@ class MapWindow:
         files.pack(side="bottom", anchor="w", pady=(4, 0))
         Pill(files, self.export_route, "导出路线", compact=True, background=C.PANEL).pack(side="left", padx=4)
         Pill(files, self.import_route, "导入路线", compact=True, background=C.PANEL).pack(side="left", padx=4)
+        Pill(files, self.copy_route_share_code, "复制分享码", compact=True,
+             background=C.PANEL).pack(side="left", padx=4)
+        Pill(files, self.paste_route_share_code, "粘贴分享码", compact=True,
+             background=C.PANEL).pack(side="left", padx=4)
         self.swatches = []
         for color in DRAW_COLORS:
             swatch = tk.Canvas(bar, width=26, height=26, bg=C.PANEL, highlightthickness=0, cursor="hand2")
@@ -3386,10 +3600,39 @@ class MapWindow:
         return "break"
 
     def drawings_changed(self):
+        if getattr(self, "current_tab", None) == "routes":
+            self.refresh_routes_ui()
         self.drawings_dirty = True
         self.overlay_revision += 1
         self.schedule_save()
         self.request_draw()
+
+    def draw_presets(self, width, height, zoom):
+        c = self.canvas
+        if not hasattr(self, "preset_map_item"):
+            self.preset_map_item = c.create_image(0, 0, anchor="nw")
+            c.tag_raise(self.preset_map_item, self.map_item)
+        presets = self.shown_presets(self.region)
+        if not presets:
+            if self.preset_map_cache is not None or c.itemcget(self.preset_map_item, "image"):
+                c.itemconfigure(self.preset_map_item, image="")
+                self.preset_photo = None
+            self.preset_map_cache = None
+            return
+        margin = PRESET_VIEW_MARGIN
+        key = (self.region, width, height, zoom, tuple(map(id, presets)))
+        cached = self.preset_map_cache
+        if cached and key == cached[0]:
+            dx = (cached[1][0] - self.center[0]) * zoom
+            dy = (cached[1][1] - self.center[1]) * zoom
+            if max(abs(dx), abs(dy)) <= margin - 2:
+                c.coords(self.preset_map_item, round(dx) - margin, round(dy) - margin)
+                return
+        image = preset_route_layer(presets, self.center, zoom, width + 2 * margin, height + 2 * margin)
+        self.preset_photo = ImageTk.PhotoImage(image, master=self.root)
+        c.itemconfigure(self.preset_map_item, image=self.preset_photo)
+        c.coords(self.preset_map_item, -margin, -margin)
+        self.preset_map_cache = key, self.center
 
     def draw_drawings(self, screen):
         """把本区域的线画到画布上：深色描边 + 彩色主线 + 末端箭头，位于底图之上、点位之下。"""
@@ -3412,7 +3655,7 @@ class MapWindow:
                 for item in self.drawing_items[stroke_id]:
                     c.coords(item, *coords)
         for shadow, line in self.drawing_items.values():
-            c.tag_raise(shadow, self.map_item)
+            c.tag_raise(shadow, getattr(self, "preset_map_item", self.map_item))
             c.tag_raise(line, shadow)
         self.drawings_dirty = False
 

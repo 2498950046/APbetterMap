@@ -1,4 +1,5 @@
 """地图底图、点位图标和标尺的共用渲染逻辑。"""
+from collections import OrderedDict
 from functools import lru_cache
 import math
 
@@ -230,6 +231,88 @@ def viewport_image(data, center, zoom, width, height, explored=None, theme_name=
         from .explore import tint_image
         tint_image(image, explored, center, zoom, width, height, offset, PALETTES[theme_name]["EXPLORED"])
     return image, *offset
+
+
+PRESET_ROUTE_ALPHA = 217
+PRESET_ROUTE_WIDTH = 3
+PRESET_SHADOW_WIDTH = 6
+PRESET_SHADOW = (16, 21, 31, 150)
+PRESET_ARROW_SPACING = 120
+PRESET_START_RADIUS = 9
+PRESET_END_RADIUS = 4
+PRESET_ARROW_SIZE = 7
+PRESET_OVERLAY_MARGIN = 48
+PRESET_OVERLAY_CACHE_SIZE = 4
+
+
+def preset_route_layer(presets, center, zoom, width, height):
+    layer = Image.new("RGBA", (width, height))
+    draw = ImageDraw.Draw(layer)
+    for preset in presets:
+        for index, stroke in enumerate(preset["strokes"], 1):
+            pts = [screen_point(x, y, center, zoom, width, height) for x, y in stroke["points"]]
+            hex_color = stroke["color"]
+            color = tuple(int(hex_color[i:i+2], 16) for i in (1, 3, 5)) + (PRESET_ROUTE_ALPHA,)
+            # 和手绘路线一样先画深色描边，避免在花哨底图上看不清。
+            draw.line(pts, fill=PRESET_SHADOW, width=PRESET_SHADOW_WIDTH, joint="curve")
+            draw.line(pts, fill=color, width=PRESET_ROUTE_WIDTH, joint="curve")
+            until_arrow = PRESET_ARROW_SPACING
+            for (x, y), (nx, ny) in zip(pts, pts[1:]):
+                dx, dy = nx - x, ny - y
+                length = math.hypot(dx, dy)
+                if length < until_arrow:
+                    until_arrow -= length
+                    continue
+                ux, uy = dx / length, dy / length
+                size = PRESET_ARROW_SIZE
+                # Clip the arrow iteration on the dominant axis; the phase still follows the whole stroke.
+                axis, unit, extent = (x, ux, width) if abs(ux) >= abs(uy) else (y, uy, height)
+                near, far = sorted(((-size - axis) / unit, (extent + size - axis) / unit))
+                first = max(0, math.ceil((near - until_arrow) / PRESET_ARROW_SPACING))
+                last = math.floor((min(length, far) - until_arrow) / PRESET_ARROW_SPACING)
+                for step in range(first, last + 1):
+                    offset = until_arrow + step * PRESET_ARROW_SPACING
+                    px, py = x + ux * offset, y + uy * offset
+                    if -size <= px <= width + size and -size <= py <= height + size:
+                        bx, by = px - ux * size, py - uy * size
+                        draw.line(((bx - uy * size, by + ux * size), (px, py),
+                                   (bx + uy * size, by - ux * size)), fill=color, width=PRESET_ROUTE_WIDTH)
+                until_arrow = PRESET_ARROW_SPACING - (length - until_arrow) % PRESET_ARROW_SPACING
+            x, y = pts[-1]
+            r = PRESET_END_RADIUS
+            draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=PRESET_ROUTE_WIDTH)
+            x, y = pts[0]
+            label = stroke.get("label", str(index))
+            label_font = ui_font(11)
+            r = max(PRESET_START_RADIUS, math.ceil(label_font.getlength(label) / 2) + 3)
+            draw.ellipse((x-r, y-r, x+r, y+r), fill=color)
+            draw.text((x, y), label, fill=(16, 21, 31, PRESET_ROUTE_ALPHA), font=label_font, anchor="mm")
+    return layer
+
+
+class PresetOverlayViewport:
+    def __init__(self):
+        self.layers = OrderedDict()
+
+    def composite(self, image, presets, center, zoom):
+        width, height = image.size
+        margin = PRESET_OVERLAY_MARGIN
+        for preset in presets:
+            key = (id(preset), zoom, width, height)
+            cached = self.layers.pop(key, None)
+            if cached is not None:
+                _, origin, layer = cached
+                dx = round((origin[0] - center[0]) * zoom)
+                dy = round((origin[1] - center[1]) * zoom)
+            if cached is None or max(abs(dx), abs(dy)) >= margin:
+                layer = preset_route_layer((preset,), center, zoom, width + 2 * margin, height + 2 * margin)
+                origin = center
+                dx = dy = 0
+            self.layers[key] = preset, origin, layer
+            if len(self.layers) > PRESET_OVERLAY_CACHE_SIZE:
+                self.layers.popitem(last=False)
+            left, top = margin - dx, margin - dy
+            image.alpha_composite(layer, source=(left, top, left + width, top + height))
 
 
 def screen_point(x, y, center, zoom, width, height):
