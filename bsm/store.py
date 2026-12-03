@@ -43,8 +43,12 @@ def sweep_defaults():
                 mount_radius=100, foot_radius=35)
 
 
+REGION_LAYER_KEYS = ("region_borders", "region_names", "region_outer")
+
+
 def defaults():
     return {"done": {}, "markers": {}, "filters": {}, "auto_done": True,
+            **dict.fromkeys(REGION_LAYER_KEYS, True),
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "show_explored": True, "explore_paused": False,
@@ -224,7 +228,8 @@ def sanitize(raw):
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
-    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused", "auto_done"):
+    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused", "auto_done",
+                *REGION_LAYER_KEYS):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
     if "scan_meters" in raw:

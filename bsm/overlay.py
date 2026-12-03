@@ -81,6 +81,7 @@ class OverlayWindow:
         self.coverage = lambda region: (None, None)
         self.sweep = lambda region: (None, None, ())
         self.catches = lambda region: ()
+        self.region_layers = lambda: (False, False, False)
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
         self.overlap = self.affinity_error = False
@@ -393,8 +394,9 @@ class OverlayWindow:
         zoom = self.settings["zoom"]
         coverage_version, cells = self.coverage(region)
         sweep_version, sweep_mask, uncovered = self.sweep(region)
+        borders, _, outer = self.region_layers()
         crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
-                    coverage_version, sweep_version)
+                    coverage_version, sweep_version, borders, outer)
         key = crop_key, heading, stale
         if key == self.draw_key or now < self.next_draw:
             return
@@ -402,7 +404,8 @@ class OverlayWindow:
             self.base = Image.new("RGBA", (width, height), C.CANVAS)
             if data is not None:
                 crop = viewport_image(data, center, zoom, width, height, sweep_mask, C.name,
-                                      uncovered if zoom <= .2 else ())
+                                      uncovered if zoom <= .2 else (), region=region,
+                                      region_layers=(borders, False, outer))
                 if crop:
                     image, x, y = crop
                     tint_image(image, cells, center, zoom, width, height, (x, y), C.EXPLORED)

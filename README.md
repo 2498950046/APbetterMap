@@ -126,6 +126,7 @@ python tools/make_icon.py                      # 重新生成 assets/app.ico
 | 新芽山谷、弗利斯城邦底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（wiki.biligame.com/ap；与星原档案室互动地图所用底图相同） | Releases 素材包附带；备用：`tools/fetch_tiles.py` |
 | 夏露露村底图 | 星原档案室 互动地图（promilia.wiki） | Releases 素材包附带；备用：`tools/fetch_poi.py` |
 | 互动地图点位数据、点位图标 | 星原档案室 互动地图（promilia.wiki） | Releases 素材包附带；备用：`tools/fetch_poi.py` |
+| 区域轮廓与名称 | [星原档案室区域探索数据](https://promilia.wiki/interactive-map/js/region-exploration-data.js) | Releases 素材包附带；也可在工具内下载素材 |
 | 游戏画面、地图美术、图标原画 | 《蓝色星原：旅谣》（积咪网络开发、蛮啾网络发行） | 由上述站点整理，本项目不直接提取游戏文件 |
 
 - Git 仓库不提供上述素材的数据包。README 截图和动图展示了工具内渲染的部分地图与点位。为避免每位用户都去原站重复抓取、给原站服务器带来压力，**Releases 发布包中附带了一份素材副本**，并保留来源说明（包内 `素材来源与免责声明.txt`）。本项目**未获得**上述站点或游戏官方的授权；附带素材仅供个人非商业使用，请勿二次分发或用于商业用途。

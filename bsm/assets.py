@@ -17,6 +17,7 @@ from PIL import Image
 
 from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
 from .poi import FILES, decode_text, point_entries, valid_point
+from .regions import FILENAME as REGION_FILENAME, decode_regions
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
 POI_BASE = "https://promilia.wiki/interactive-map"
@@ -53,6 +54,8 @@ def _valid(path, data):
     try:
         if path.suffix == ".404":
             return not data
+        if path.name == REGION_FILENAME:
+            return bool(decode_regions(data.decode("utf-8")))
         if path.suffix == ".js":
             points = point_entries(decode_text(data.decode("utf-8")))
             return all(isinstance(p, dict) and (p.get("markerType") == "spawner"
@@ -71,7 +74,7 @@ def _valid(path, data):
                 image.load()
             return correct
     except (OSError, ValueError, SyntaxError, EOFError, ElementTree.ParseError,
-            Image.DecompressionBombError, OverflowError):
+            Image.DecompressionBombError, OverflowError, RecursionError):
         return False
 
 
@@ -152,7 +155,8 @@ def _fetch(path, url, tile, stop_event):
 
 
 def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIONS,
-                 include_poi=True, tile_finished=None, tile_error=None, report_failures=None):
+                 include_poi=True, include_regions=None, tile_finished=None, tile_error=None,
+                 report_failures=None):
     """Return new files. Report the failure count if requested, otherwise raise the first failure."""
     groups = {
         region: [(path, url) for path, url in _tiles(root, region)
@@ -160,7 +164,11 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
         for region in regions
     }
     pois = [(path, url) for path, url in _pois(root) if not _present(path)] if include_poi else []
-    total = sum(map(len, groups.values())) + len(pois)
+    region_path = root / "poi" / REGION_FILENAME
+    if include_regions is None:
+        include_regions = include_poi and groups.keys() == set(TILE_REGIONS)
+    region_needed = include_regions and not _present(region_path)
+    total = sum(map(len, groups.values())) + len(pois) + int(region_needed)
     done = new_files = 0
     failed = []  # 个别底图下载失败不中断其余下载，最后统一报错（下次启动还会补）
     lock = Lock()
@@ -220,6 +228,12 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
             if len(failed) == 1:
                 logging.warning("点位素材下载失败 %s", path.name, exc_info=True)
         report("点位 · 星原档案室")
+    if region_needed and not stop_event.is_set():
+        try:
+            new_files += _fetch(region_path, f"{POI_BASE}/js/{REGION_FILENAME}", False, stop_event)
+        except Exception:
+            logging.warning("区域边界素材下载失败", exc_info=True)
+        report("区域边界 · 星原档案室")
     if failed:
         if report_failures is None:
             raise failed[0]
@@ -230,7 +244,8 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
 # —— 从本项目 GitHub 发布页下载素材包（首选；原站逐张抓取只作备用）——
 _BUNDLE_MEMBER = re.compile(
     r"maps/(?:tiles/(?:xysg|fls)/-?\d{1,2}_-?\d{1,2}\.png(?:\.404)?"
-    r"|poi/tc-\d{6}\.js|poi/icons/[a-z-]{2,32}\.(?:png|svg)|native/tex_minimap_\d{6}\.webp)")
+    r"|poi/(?:tc-\d{6}|region-exploration-data)\.js"
+    r"|poi/icons/[a-z-]{2,32}\.(?:png|svg)|native/tex_minimap_\d{6}\.webp)")
 BUNDLE_LIMIT = 300_000_000  # 素材包大小上限（防止异常响应占满磁盘）
 
 

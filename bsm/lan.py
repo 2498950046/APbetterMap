@@ -23,6 +23,7 @@ from . import fsutil
 from .explore import COVERAGE_ALPHA, SIDE
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
 from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
+from .regions import REGION_FILE, load_regions, region_revision
 from .render import pin
 
 LOCAL_NETWORKS = tuple(map(IPv4Network, (
@@ -34,6 +35,23 @@ ICON = re.compile(r"/icons/([0-9]{1,3}|done)\.png")
 ICON_NAMES = (*CATEGORIES, None)
 ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
+SSE_CLIENT_LIMIT = 12
+SSE_PING_SECONDS = 10
+
+
+@lru_cache(maxsize=len(REGIONS) * 2)
+def region_payload(path, revision, region):
+    geometry = load_regions(path, revision).get(region) if revision is not None else None
+    if geometry is None:
+        return json_bytes(dict(outer=[], borders=[], names=[]))
+
+    def paths(lines):
+        return [[[round(float(x)), round(float(y))] for x, y in line] for line in lines]
+
+    return json_bytes(dict(outer=paths(geometry.outer), borders=paths(geometry.borders),
+                           names=[dict(name=r.name, x=round(float(r.anchor[0])),
+                                       y=round(float(r.anchor[1])), w=round(float(r.width)))
+                                  for r in geometry.regions]))
 
 
 def is_local_ipv4(value):
@@ -166,6 +184,7 @@ class LanServer:
         self.token_path = Path(token_path)
         self._actions = SimpleQueue()
         self.lock = Lock()
+        self.region_payload_lock = Lock()
         self.stopped = Event()
         self.http = self.thread = None
         self.clients = 0
@@ -355,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
         logging.debug("手机同步 %s %s", self.command, code)
 
     def reply(self, code, body=b"", mime="text/plain; charset=utf-8", cache="no-store", cookie=None,
-              etag=None):
+              etag=None, events_full=False):
         self.send_response(code)
         self.send_header("Content-Type", mime)
         if code not in (204, 304):
@@ -363,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         if etag:
             self.send_header("ETag", etag)
+        if events_full:
+            self.send_header("X-Events-Full", "1")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if mime.startswith("text/html"):
@@ -418,7 +439,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             with self.lan.lock:
                 state = self.lan.state
-            self.reply(200, json_bytes(state), "application/json")
+                events_full = self.lan.clients >= SSE_CLIENT_LIMIT
+            self.reply(200, json_bytes(state), "application/json", events_full=events_full)
+        elif path == "/api/regions":
+            region = query.get("region", [""])[0]
+            if region not in REGIONS:
+                self.reply(404)
+                return
+            with self.lan.region_payload_lock:
+                try:
+                    stat = REGION_FILE.stat()
+                    revision = (stat.st_mtime_ns, stat.st_size, stat.st_ino, region_revision())
+                except OSError:
+                    revision = None
+                body = region_payload(REGION_FILE, revision, region)
+            self.reply(200, body, "application/json")
         elif path == "/api/pois":
             region = query.get("region", [""])[0]
             if region not in REGIONS:
@@ -524,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def events(self):
         with self.lan.lock:
-            accepted = self.lan.clients < 8
+            accepted = self.lan.clients < SSE_CLIENT_LIMIT
             if accepted:
                 self.lan.clients += 1
         if not accepted:
@@ -538,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             state, version, sweep_version = None, -1, 0
-            heartbeat = monotonic() + 15
+            heartbeat = monotonic() + SSE_PING_SECONDS
             while not self.server.stopped.is_set():
                 with self.lan.lock:
                     latest, revision = self.lan.state, self.lan.version
@@ -553,8 +588,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(f"event: sweep\ndata: {sweep_revision}\n\n".encode("ascii"))
                     sweep_version = sweep_revision
                 if monotonic() >= heartbeat:
-                    self.wfile.write(b": heartbeat\n\n")
-                    heartbeat = monotonic() + 15
+                    self.wfile.write(b"event: ping\ndata: 1\n\n")
+                    heartbeat = monotonic() + SSE_PING_SECONDS
                 self.server.stopped.wait(.2)
         except OSError:
             pass

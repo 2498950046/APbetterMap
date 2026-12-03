@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .mapdata import SIZE
 from .poi import CATEGORIES, FALLBACK, ICONS
+from .regions import forget_regions, regions_if_ready
 from .theme import C
 
 BACKGROUND = "#161D28"
@@ -18,6 +19,96 @@ METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
 
 
 _EDGE_KERNEL = np.ones((3, 3), np.uint8)
+REGION_LABEL_MIN_WIDTH = 120
+REGION_LABEL_MAX_ZOOM = .25
+REGION_LABEL_SIZE = 16
+REGION_TILE_SIZE = 256
+REGION_LINE_SHIFT = 4
+REGION_LABEL_STROKE = 2
+REGION_BORDER_STYLE = ((96, 94, 92), (199, 221, 229), 1, 2)
+REGION_OUTER_STYLE = ((58, 55, 56), (208, 231, 245), 2, 3)
+REGION_SHADE = {
+    "dark": np.rint(np.arange(256) * .52).astype(np.uint8),
+    "light": np.rint(np.arange(256) * .58).astype(np.uint8),
+}
+
+
+def _shade_source(source, geometry, factor, left, top, theme_name):
+    outside = np.full(source.shape[:2], 255, np.uint8)
+    for contour in geometry.outer:
+        points = np.rint(contour / factor).astype(np.int32)
+        cv2.fillPoly(outside, [points], 0, offset=(-left, -top))
+    if not cv2.countNonZero(outside):
+        return source
+    shaded = source.copy()
+    cv2.copyTo(cv2.LUT(source, REGION_SHADE[theme_name]), outside, shaded)
+    return shaded
+
+
+@lru_cache(maxsize=4)
+def _shaded_display(data, geometry, factor, theme_name):
+    return _shade_source(data.display[factor], geometry, factor, 0, 0, theme_name)
+
+
+@lru_cache(maxsize=128)
+def _shaded_tile(data, geometry, left, top, theme_name):
+    size = REGION_TILE_SIZE
+    source = data.original_crop(left, top, left + size, top + size)
+    return _shade_source(source, geometry, 1, left, top, theme_name)
+
+
+def _shaded_original_crop(data, geometry, left, top, right, bottom, theme_name):
+    crop = np.empty((bottom - top, right - left, 3), np.uint8)
+    size = REGION_TILE_SIZE
+    for y in range(top // size * size, bottom, size):
+        y1, y2 = max(top, y), min(bottom, y + size)
+        for x in range(left // size * size, right, size):
+            x1, x2 = max(left, x), min(right, x + size)
+            tile = _shaded_tile(data, geometry, x, y, theme_name)
+            crop[y1-top:y2-top, x1-left:x2-left] = tile[y1-y:y2-y, x1-x:x2-x]
+    return crop
+
+
+def clear_region_render_cache():
+    forget_regions()
+    _shaded_display.cache_clear()
+    _shaded_tile.cache_clear()
+
+
+def _draw_region_lines(image, geometry, layers, left, top, sx, sy):
+    origin = (left, top)
+    scale = np.array((sx, sy)) * (1 << REGION_LINE_SHIFT)
+    borders = ([np.rint((line - origin) * scale).astype(np.int32)
+                for line in geometry.borders] if layers[0] else [])
+    outer = ([np.rint((polygon - origin) * scale).astype(np.int32)
+              for polygon in geometry.outer] if layers[2] else [])
+    for points, closed, (halo, stroke, thickness, halo_width) in (
+            (borders, False, REGION_BORDER_STYLE), (outer, True, REGION_OUTER_STYLE)):
+        if points:
+            cv2.polylines(image, points, closed, halo, halo_width, cv2.LINE_AA, REGION_LINE_SHIFT)
+            cv2.polylines(image, points, closed, stroke, thickness, cv2.LINE_AA, REGION_LINE_SHIFT)
+
+
+@lru_cache(maxsize=32)
+def _region_label(name):
+    font = ui_font(REGION_LABEL_SIZE)
+    left, top, right, bottom = font.getbbox(name, anchor="mm", stroke_width=REGION_LABEL_STROKE)
+    label = Image.new("RGBA", (right-left, bottom-top))
+    ImageDraw.Draw(label).text((-left, -top), name, font=font, anchor="mm", fill="#fff4da",
+                               stroke_width=REGION_LABEL_STROKE, stroke_fill="#29242a")
+    return label, left, top
+
+
+def _draw_region_labels(image, geometry, zoom, left, top, sx, sy):
+    if zoom > REGION_LABEL_MAX_ZOOM:
+        return
+    for region in geometry.regions:
+        if region.width * zoom >= REGION_LABEL_MIN_WIDTH:
+            x, y = region.anchor
+            label, dx, dy = _region_label(region.name)
+            screen_x, screen_y = round((x-left)*sx) + dx, round((y-top)*sy) + dy
+            if -label.width < screen_x < image.width and -label.height < screen_y < image.height:
+                image.paste(label, (screen_x, screen_y), label)
 
 
 def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
@@ -68,7 +159,8 @@ def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, ma
     return scaled_bgr
 
 
-def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=()):
+def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
+                   *, region=None, region_layers=(False, False, False)):
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
@@ -80,14 +172,26 @@ def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_nam
     x2, y2 = min(limit, math.ceil(left+width/z)), min(limit, math.ceil(top+height/z))
     if x2 <= x1 or y2 <= y1:
         return None
-    crop = (data.original_crop(x1, y1, x2, y2) if factor == 1
-            else data.display[factor][y1:y2, x1:x2])
+    geometry = (regions_if_ready() or {}).get(region) if any(region_layers) and region else None
+    shade = geometry is not None and region_layers[2]
+    if factor == 1:
+        crop = (_shaded_original_crop(data, geometry, x1, y1, x2, y2, theme_name)
+                if shade else data.original_crop(x1, y1, x2, y2))
+    else:
+        display = _shaded_display(data, geometry, factor, theme_name) if shade else data.display[factor]
+        crop = display[y1:y2, x1:x2]
     size = max(1, round((x2-x1)*z)), max(1, round((y2-y1)*z))
     scaled = cv2.resize(crop, size, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_LINEAR)
     if sweep_mask is not None or uncovered:
         composite_sweep_bgr(scaled, sweep_mask, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
                             theme_name, uncovered)
-    return Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)), round((x1-left)*z), round((y1-top)*z)
+    if geometry:
+        sx, sy = size[0] / ((x2-x1)*factor), size[1] / ((y2-y1)*factor)
+        _draw_region_lines(scaled, geometry, region_layers, x1*factor, y1*factor, sx, sy)
+    image = Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB))
+    if geometry and region_layers[1]:
+        _draw_region_labels(image, geometry, zoom, x1*factor, y1*factor, sx, sy)
+    return image, round((x1-left)*z), round((y1-top)*z)
 
 
 def screen_point(x, y, center, zoom, width, height):

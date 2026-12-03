@@ -24,40 +24,52 @@
   --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
 }
 * { box-sizing:border-box }
+html, body { overscroll-behavior:none; overflow:hidden; height:100% }
 body { margin:0; overflow:hidden; background:var(--map); color:var(--text);
-  font:14px system-ui,"Microsoft YaHei",sans-serif }
-canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:grab }
+  font:14px system-ui,"Microsoft YaHei",sans-serif; touch-action:pan-y;
+  user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
+canvas { position:fixed; top:0; left:0; width:100%; height:var(--viewport-height,100%);
+  touch-action:none; cursor:grab }
 canvas:active { cursor:grabbing }
 header, section, #offline { background:var(--panel); border:1px solid var(--border);
   border-radius:16px; box-shadow:0 5px 20px var(--shadow) }
 header { position:fixed; top:max(10px,env(safe-area-inset-top));
   left:max(10px,env(safe-area-inset-left)); right:max(10px,env(safe-area-inset-right));
-  display:flex; align-items:center; gap:6px; padding:6px 7px 6px 12px }
-header strong { margin-right:auto }
-header button { flex-shrink:0 }
-#status { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis;
+  display:flex; align-items:center; gap:4px; padding:6px; touch-action:none }
+header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+header button { flex-shrink:0; padding:0 6px }
+#status { flex:1; min-width:calc(4em + 26px); color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis;
   white-space:nowrap; background:var(--field); border-radius:20px; padding:5px 7px }
 #status::before { content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
   border-radius:50%; background:#7b8799 }
+@media (max-width:380px) {
+  header { gap:2px }
+  header button { padding:0 4px }
+}
 #status[data-level=ok]::before { background:#65d5a1 }
 #status[data-level=wait]::before { background:#ebc57a }
 button { min-height:42px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
-  background:var(--field); color:var(--text); font:inherit; cursor:pointer }
+  background:var(--field); color:var(--text); font:inherit; cursor:pointer; touch-action:manipulation }
 button[aria-pressed=true], #done { color:var(--accent); font-weight:650 }
 button:disabled { opacity:.65; cursor:wait }
-#offline { position:fixed; top:calc(max(10px,env(safe-area-inset-top)) + 66px);
-  left:50%; transform:translateX(-50%); padding:8px 14px; white-space:nowrap }
-section { position:fixed; bottom:max(10px,env(safe-area-inset-bottom)); left:50%;
-  transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px; }
+#offline { position:fixed; top:var(--header-end,70px);
+  left:50%; transform:translateX(-50%); padding:8px 14px; width:max-content;
+  max-width:calc(100% - 32px); text-align:center }
+section { position:fixed; bottom:calc(var(--viewport-bottom,0px) + max(10px,env(safe-area-inset-bottom))); left:50%;
+  transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px;
+  overflow:auto; overscroll-behavior:contain; touch-action:pan-y }
+#sheet { max-height:36%; max-height:calc(var(--viewport-height,100vh) * .36) }
 .detail { display:flex; align-items:center; gap:10px; margin-bottom:8px }
 .detail img { width:32px; height:32px }
 .detail div { flex:1; min-width:0 }
 h1 { font-size:16px; margin:0; overflow-wrap:anywhere }
 p { margin:4px 0 0; color:var(--muted) }
 #done { width:100% }
-#sweepCatches { max-height:30vh; overflow:auto }
 #sweepCatches button { display:block; width:100%; text-align:left; margin-top:4px }
-#sweepPanel { position:fixed; top:68px; bottom:auto; right:10px; left:auto; transform:none; width:auto; max-width:calc(100vw - 20px); padding:10px; background:var(--panel); border-radius:10px }
+#sweepPanel { top:var(--panel-start,70px); bottom:auto; right:max(10px,env(safe-area-inset-right));
+  left:auto; transform:none; width:max-content;
+  max-width:calc(100% - max(10px,env(safe-area-inset-left)) - max(10px,env(safe-area-inset-right)));
+  max-height:var(--panel-height,40vh); padding:10px; border-radius:10px }
 </style>
 </head>
 <body>
@@ -66,9 +78,9 @@ p { margin:4px 0 0; color:var(--muted) }
   <strong id="region">地图</strong>
   <span id="status" role="status">正在连接</span>
   <button id="follow" aria-pressed="true">跟随</button>
-  <button id="explore" aria-pressed="true">扫图记录</button>
+  <button id="explore" aria-label="扫图记录" aria-pressed="true">扫图</button>
   <button id="sweepButton" aria-expanded="false">刷奇波</button>
-  <button id="theme" aria-label="切换主题">◐</button>
+  <button id="theme" aria-label="切换主题" aria-pressed="false">◐</button>
 </header>
 <section id="sweepPanel" aria-label="刷奇波" hidden>
   <p id="sweepStats" role="status"></p>
@@ -99,19 +111,72 @@ let state = {}, player = null, following = true, firstFix = true, needsDraw = tr
 let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
 const visibleTiles = new Set();
 let moving = false, tap = null, pendingAction = null;
-let stream, retry = 500, poiRequest = 0, poiVersion = -1;
+let stream, retry = 500, reconnectTimer = null, connection = 0, lastEvent = 0;
+let activePage = true, expired = false, poiRequest = 0, poiVersion = -1;
+const SSE_STALE_MS = 35000, SSE_CHECK_MS = 5000;
+const pendingRequests = new Map();
+let poiTimer, frameId, doneTimer, finishDoneDelay;
+const MAX_DPR = 2, MAX_CANVAS_PIXELS = 3000000, ICON_LIMIT = 96;
+const REGION_LABEL_MIN_WIDTH = 120, REGION_LABEL_MAX_ZOOM = .25;
+const DOUBLE_TAP_MS = 300;
+let regionKey, regionGeometry, regionTimer, regionController;
+let cachedRegionRevision;
+const regionCache = new Map();
+const root = document.documentElement;
+const header = document.querySelector("header");
+
+function updateViewport() {
+  const viewport = window.visualViewport;
+  const visibleHeight = viewport && viewport.height || window.innerHeight;
+  root.style.setProperty("--viewport-height", visibleHeight + "px");
+  root.style.setProperty("--viewport-bottom", Math.max(0, window.innerHeight - visibleHeight) + "px");
+  layoutPanels();
+}
+function layoutPanels() {
+  const headerEnd = header.getBoundingClientRect().bottom + 6;
+  const banner = $("offline");
+  root.style.setProperty("--header-end", headerEnd + "px");
+  const start = banner.hidden ? headerEnd : banner.getBoundingClientRect().bottom + 6;
+  const sheet = $("sheet");
+  const bottom = sheet.hidden ? canvas.clientHeight - 10 : sheet.getBoundingClientRect().top - 6;
+  root.style.setProperty("--panel-start", start + "px");
+  root.style.setProperty("--panel-height", Math.max(0, bottom - start) + "px");
+}
+window.addEventListener("resize", updateViewport);
+if (window.visualViewport) window.visualViewport.addEventListener("resize", updateViewport);
+if (typeof ResizeObserver === "function") {
+  const observer = new ResizeObserver(layoutPanels);
+  for (const node of [header, $("offline"), $("sheet")]) observer.observe(node);
+}
+updateViewport();
+
+function jsonRequest(url, controller) {
+  return request(url, response => {
+    if (!response.ok) throw Error(response.status);
+    return response.json();
+  }, {}, controller);
+}
 
 // The initial response installs a same-origin cookie for all subsequent requests.
-if (location.search) history.replaceState(null, "", location.pathname);
+if (location.search) {
+  try { history.replaceState(null, "", location.pathname); } catch {}
+}
 try {
   const savedTheme = localStorage.getItem("theme");
   if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
 } catch {}
+function syncTheme() {
+  $("theme").setAttribute("aria-pressed",
+    String((root.dataset.theme || (systemTheme.matches ? "dark" : "light")) === "dark"));
+}
+if (systemTheme.addEventListener) systemTheme.addEventListener("change", syncTheme);
+else systemTheme.addListener(syncTheme);
+syncTheme();
 $("theme").onclick = () => {
-  const root = document.documentElement;
   const current = root.dataset.theme || (systemTheme.matches ? "dark" : "light");
   root.dataset.theme = current === "dark" ? "light" : "dark";
   try { localStorage.setItem("theme", root.dataset.theme); } catch {}
+  syncTheme();
 };
 
 function screen(x, y) {
@@ -141,25 +206,139 @@ function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
   follow(false);
 }
 
-let sweep = null, sweepRequest = 0;
-let showExplored, coverage = null, coverageRequest = null;
+function trace(path, lines, closed) {
+  for (const line of lines) {
+    if (!line.length) continue;
+    path.moveTo(line[0][0], line[0][1]);
+    for (let i = 1; i < line.length; i++) path.lineTo(line[i][0], line[i][1]);
+    if (closed) path.closePath();
+  }
+}
+function loadRegions() {
+  const key = state.region + ":" + state.region_revision;
+  if (regionKey === key) return;
+  regionKey = key;
+  regionGeometry = null;
+  clearTimeout(regionTimer);
+  if (regionController) regionController.abort();
+  if (cachedRegionRevision !== state.region_revision) {
+    cachedRegionRevision = state.region_revision;
+    regionCache.clear();
+  }
+  regionGeometry = regionCache.get(state.region);
+  if (regionGeometry) return;
+  const controller = regionController = new AbortController();
+  const region = state.region;
+  let delay = 750;
+  const url = "/api/regions?region=" + encodeURIComponent(region);
+  async function load() {
+    if (controller.signal.aborted || expired || !activePage) return;
+    try {
+      const data = await jsonRequest(url, controller);
+      if (controller.signal.aborted) return;
+      if (typeof Path2D === "function") {
+        data.edge = new Path2D();
+        data.shade = new Path2D();
+        data.lines = new Path2D();
+        data.shade.rect(-4 * SIZE, -4 * SIZE, 9 * SIZE, 9 * SIZE);
+        trace(data.shade, data.outer, true);
+        trace(data.edge, data.outer, true);
+        trace(data.lines, data.borders, false);
+      }
+      regionCache.set(region, data);
+      regionGeometry = data;
+      needsDraw = true;
+    } catch {
+      if (!controller.signal.aborted && !expired && activePage) {
+        regionTimer = setTimeout(load, delay);
+        delay = Math.min(MAX_RETRY_MS, delay * 2);
+      }
+    }
+  }
+  load();
+}
+function drawRegions() {
+  const geometry = regionGeometry;
+  const [borders, names, outer] = state.region_layers || [];
+  if (!geometry || !state.map_ready || !(borders || names || outer)) return;
+  const [left, top] = screen(0, 0);
+  ctx.save();
+  try {
+    ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * left, dpr * top);
+    ctx.lineJoin = ctx.lineCap = "round";
+    function stroke(path, lines, closed, width, color) {
+      if (!path) { ctx.beginPath(); trace(ctx, lines, closed); }
+      ctx.lineWidth = (width + 2) / zoom;
+      ctx.strokeStyle = "rgba(26,22,24,.52)";
+      if (path) ctx.stroke(path); else ctx.stroke();
+      ctx.lineWidth = width / zoom;
+      ctx.strokeStyle = color;
+      if (path) ctx.stroke(path); else ctx.stroke();
+    }
+    if (outer && geometry.outer.length) {
+      ctx.fillStyle = "rgba(0,0,0,.45)";
+      if (geometry.shade) ctx.fill(geometry.shade, "evenodd");
+      else {
+        ctx.beginPath();
+        ctx.rect(-4 * SIZE, -4 * SIZE, 9 * SIZE, 9 * SIZE);
+        trace(ctx, geometry.outer, true);
+        ctx.fill("evenodd");
+      }
+      stroke(geometry.edge, geometry.outer, true, 1.7, "rgba(255,244,218,.85)");
+    }
+    if (borders && geometry.borders.length) {
+      stroke(geometry.lines, geometry.borders, false, 1, "rgba(255,244,218,.7)");
+    }
+  } finally {
+    ctx.restore();
+  }
+  if (!names || zoom > REGION_LABEL_MAX_ZOOM) return;
+  ctx.save();
+  try {
+    ctx.font = '600 14px system-ui, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#29242a";
+    ctx.fillStyle = "#fff4da";
+    for (const label of geometry.names) {
+      if (zoom * label.w < REGION_LABEL_MIN_WIDTH) continue;
+      const x = label.x * zoom + left, y = label.y * zoom + top;
+      if (x < -100 || x > width + 100 || y < -14 || y > height + 14) continue;
+      ctx.strokeText(label.name, x, y);
+      ctx.fillText(label.name, x, y);
+    }
+  } finally {
+    ctx.restore();
+  }
+}
 
-function loadCoverage() {
+const SWEEP_RETRY_MS = 1500;
+let sweep = null, sweepRequest = 0, sweepController, sweepBusy = false, sweepTimer;
+let showExplored, coverage = null, coverageRequest = null, coverageTimer, coverageController;
+
+async function loadCoverage() {
   // 带上区域：切换区域时旧区域的图片晚到，不会画到新区域上。
+  if (expired || !activePage) return;
   const key = state.region + ":" + JSON.stringify(state.coverage_key);
   if (!showExplored || !state.coverage_key || coverageRequest === key) return;
   coverageRequest = key;
-  const image = new Image();
-  image.onload = () => {
-    if (coverageRequest !== key) return;
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
+  const controller = coverageController = new AbortController();
+  try {
+    const image = await request("/api/explore?region=" + encodeURIComponent(state.region) +
+      "&v=" + encodeURIComponent(key), readImage, {}, controller);
+    if (controller.signal.aborted) return;
     coverage = image;
     needsDraw = true;
-  };
-  image.onerror = () => {
-    if (coverageRequest === key) coverageRequest = null;
-  };
-  image.src = "/api/explore?region=" + encodeURIComponent(state.region) +
-              "&v=" + encodeURIComponent(key);
+  } catch {
+    if (!controller.signal.aborted && !expired && activePage) coverageTimer = setTimeout(() => {
+      coverageRequest = null;
+      loadCoverage();
+    }, 3000);
+  }
 }
 
 $("explore").onclick = () => {
@@ -169,21 +348,23 @@ $("explore").onclick = () => {
   needsDraw = true;
 };
 
-async function loadSweep() {
-  if (!state.region) return;
+async function loadSweep(delay = SWEEP_RETRY_MS) {
+  if (!state.region || expired || !activePage) return;
+  clearTimeout(sweepTimer);
   const request = ++sweepRequest;
+  if (sweepController) sweepController.abort();
+  const controller = sweepController = new AbortController();
   try {
-    const response = await fetch("/api/sweep?region=" + encodeURIComponent(state.region));
-    if (!response.ok) return;
-    const data = await response.json();
-    if (request !== sweepRequest) return;
+    const data = await jsonRequest("/api/sweep?region=" + encodeURIComponent(state.region), controller);
+    if (controller.signal.aborted || request !== sweepRequest) return;
     sweep = data;
     const [kc, kt] = sweep.stats.kibo, [bc, bt] = sweep.stats.boss;
     const covered = kc + bc, total = kt + bt;
     const summary = sweep.catch_summary;
     const pct = total ? Math.round(100 * covered / total) + "%" : "—";
     $("sweepStats").textContent = `点位覆盖 ${pct} · ${covered}/${total} · 今日特殊奇波 ${summary.total}`;
-    $("sweepCatches").replaceChildren(...sweep.catches.map(record => {
+    const catches = document.createDocumentFragment();
+    for (const record of sweep.catches) {
       const button = document.createElement("button");
       button.textContent = record.time + " · " + (record.name || record.prefix || "闪光");
       button.onclick = () => {
@@ -191,25 +372,37 @@ async function loadSweep() {
         center(record.x, record.y);
         zoom = Math.max(zoom, .4);
       };
-      return button;
-    }));
+      catches.appendChild(button);
+    }
+    $("sweepCatches").textContent = "";
+    $("sweepCatches").appendChild(catches);
     $("sweepRecord").textContent = sweep.enabled ? "暂停记录" : "记录";
     $("sweepVisibility").textContent = sweep.visible ? "隐藏覆盖" : "显示覆盖";
     needsDraw = true;
   } catch {
-    // Reconnect or the next sweep event refreshes this snapshot.
+    if (!controller.signal.aborted && !expired && activePage && !sweep) {
+      $("sweepStats").textContent = "无法加载刷奇波记录";
+      sweepTimer = setTimeout(() => loadSweep(Math.min(MAX_RETRY_MS, delay * 2)), delay);
+    }
   }
 }
 async function sweepAction(action) {
-  if (!state.region) return;
+  if (!state.region || sweepBusy || expired || !activePage) return;
+  const region = state.region;
+  sweepBusy = true;
+  for (const id of ["sweepRecord", "sweepVisibility", "sweepClear"]) $(id).disabled = true;
   try {
-    const response = await fetch("/api/sweep", {
+    await request("/api/sweep", response => {
+      if (!response.ok) throw Error(response.status);
+    }, {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({region:state.region, action})
+      body:JSON.stringify({region, action})
     });
-    if (!response.ok) throw Error();
   } catch {
-    $("sweepStats").textContent = "刷奇波设置更新失败";
+    if (!expired && region === state.region) $("sweepStats").textContent = "刷奇波设置更新失败";
+  } finally {
+    sweepBusy = false;
+    for (const id of ["sweepRecord", "sweepVisibility", "sweepClear"]) $(id).disabled = false;
   }
 }
 $("sweepButton").onclick = () => {
@@ -220,72 +413,92 @@ $("sweepButton").onclick = () => {
 };
 $("sweepRecord").onclick = () => sweepAction("toggle");
 $("sweepVisibility").onclick = () => sweepAction("visibility");
+let clearTimer;
+function resetSweepClear() {
+  clearTimeout(clearTimer);
+  clearTimer = null;
+  $("sweepClear").textContent = "清空今日";
+}
 $("sweepClear").onclick = () => {
-  if (confirm("清空今天的刷奇波覆盖？")) sweepAction("clear");
+  if (expired || !activePage) return;
+  if (clearTimer) {
+    resetSweepClear();
+    sweepAction("clear");
+  } else {
+    $("sweepClear").textContent = "确认清空";
+    clearTimer = setTimeout(resetSweepClear, 4000);
+  }
 };
 
 function drawSweep() {
   if (!sweep) return;
   if (sweep.visible) {
+    if (!state.m_per_px) return;
     ctx.save();
-    ctx.fillStyle = ctx.strokeStyle = sweep.color || "#65F0C3";
-    ctx.globalAlpha = .26;
-    ctx.lineCap = "round";
-    if (!state.m_per_px) { ctx.restore(); return; }
-    const scale = zoom / state.m_per_px;
-    ctx.beginPath();
-    for (const stroke of sweep.strokes) {
-      for (let i = 0; i < stroke.length; i++) {
-        const [px, py, radius = 100] = stroke[i];
-        const [x, y] = screen(px, py);
-        const r = radius * scale;
-        ctx.moveTo(x + r, y);
-        ctx.arc(x, y, r, 0, Math.PI * 2);
+    try {
+      ctx.fillStyle = ctx.strokeStyle = sweep.color || "#65F0C3";
+      ctx.globalAlpha = .26;
+      ctx.lineCap = "round";
+      const scale = zoom / state.m_per_px;
+      ctx.beginPath();
+      for (const stroke of sweep.strokes) {
+        for (let i = 0; i < stroke.length; i++) {
+          const [px, py, radius = 100] = stroke[i];
+          const [x, y] = screen(px, py);
+          const r = radius * scale;
+          ctx.moveTo(x + r, y);
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+        }
       }
-    }
-    ctx.fill();
-    for (const stroke of sweep.strokes) {
-      for (let i = 1; i < stroke.length; i++) {
-        const [x, y] = screen(...stroke[i - 1]);
-        const [a, b] = screen(...stroke[i]);
-        ctx.lineWidth = 2 * (stroke[i][2] || 100) * scale;
-        ctx.beginPath();
-        ctx.moveTo(x, y);
-        ctx.lineTo(a, b);
-        ctx.stroke();
+      ctx.fill();
+      for (const stroke of sweep.strokes) {
+        for (let i = 1; i < stroke.length; i++) {
+          const [x, y] = screen(...stroke[i - 1]);
+          const [a, b] = screen(...stroke[i]);
+          ctx.lineWidth = 2 * (stroke[i][2] || 100) * scale;
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(a, b);
+          ctx.stroke();
+        }
       }
-    }
-    ctx.globalAlpha = 1;
-    if ((sweep.enabled || sweep.strokes.length) && zoom <= .2) {
-      for (const [px, py, boss] of sweep.uncovered || []) {
-        const [x, y] = screen(px, py);
-        ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
-        ctx.beginPath();
-        ctx.arc(x, y, 3, 0, Math.PI * 2);
-        ctx.fill();
+      ctx.globalAlpha = 1;
+      if ((sweep.enabled || sweep.strokes.length) && zoom <= .2) {
+        for (const [px, py, boss] of sweep.uncovered || []) {
+          const [x, y] = screen(px, py);
+          ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
+          ctx.beginPath();
+          ctx.arc(x, y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
+    } finally {
+      ctx.restore();
     }
-    ctx.restore();
   }
 }
 function drawCatches() {
   if (!sweep) return;
   ctx.save();
-  ctx.fillStyle = sweep.color || "#65F0C3";
-  for (const record of sweep.catches) {
-    const [x, y] = screen(record.x, record.y);
-    ctx.beginPath();
-    ctx.moveTo(x, y - 7); ctx.lineTo(x + 7, y);
-    ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y);
-    ctx.closePath(); ctx.fill();
+  try {
+    ctx.fillStyle = sweep.color || "#65F0C3";
+    for (const record of sweep.catches) {
+      const [x, y] = screen(record.x, record.y);
+      ctx.beginPath();
+      ctx.moveTo(x, y - 7); ctx.lineTo(x + 7, y);
+      ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y);
+      ctx.closePath(); ctx.fill();
+    }
+  } finally {
+    ctx.restore();
   }
-  ctx.restore();
 }
 
 function useState(next) {
   if (!next.region) return;
   const regionChanged = next.region !== state.region;
   if (regionChanged) {
+    cancelTap();
     center(SIZE / 2, SIZE / 2);
     zoom = minZoom();
     firstFix = true;
@@ -294,6 +507,11 @@ function useState(next) {
     categories = {};
     poiVersion = -1;
     sweep = null;
+    resetSweepClear();
+    $("sweepStats").textContent = "正在加载…";
+    $("sweepCatches").textContent = "";
+    if (coverageController) coverageController.abort();
+    clearTimeout(coverageTimer);
     coverage = coverageRequest = null;
   }
   const now = performance.now();
@@ -303,6 +521,7 @@ function useState(next) {
     from:previous || {x:next.x, y:next.y, heading:next.heading}
   } : null;
   state = next;
+  loadRegions();
   if (showExplored === undefined) {
     showExplored = state.show_explored ?? true;
     $("explore").setAttribute("aria-pressed", String(showExplored));
@@ -329,36 +548,151 @@ function markerAt(now) {
           heading:player.heading == null ? null : player.heading - turn};
 }
 
+function showConnection(message) {
+  const banner = $("offline");
+  banner.hidden = !message;
+  if (message) {
+    banner.textContent = message;
+    $("status").textContent = expired ? "链接已失效" : "正在重连";
+    $("status").dataset.level = "off";
+  }
+  layoutPanels();
+}
+function disconnect() {
+  connection++;
+  if (stream) stream.close();
+  stream = null;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+}
+function expireLink() {
+  if (expired) return;
+  expired = true;
+  disconnect();
+  clearInterval(connectionCheck);
+  cancelAnimationFrame(frameId);
+  clearTimeout(regionTimer);
+  clearTimeout(coverageTimer);
+  clearTimeout(sweepTimer);
+  clearTimeout(poiTimer);
+  clearTimeout(imageRetryTimer);
+  clearTimeout(doneTimer);
+  if (finishDoneDelay) finishDoneDelay();
+  resetSweepClear();
+  resetPointers();
+  for (const [controller, timer] of pendingRequests) {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  pendingRequests.clear();
+  showConnection("链接已失效，请在电脑上重新扫码");
+}
+async function reconnect() {
+  if (!activePage || expired || reconnectTimer !== null || !stream) return;
+  disconnect();
+  const attempt = connection;
+  const probe = new AbortController();
+  showConnection("连接中断，正在重连…");
+  const pause = retry;
+  retry = Math.min(8000, retry * 2);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    probe.abort();
+    connect();
+  }, pause + REQUEST_TIMEOUT_MS);
+  try {
+    const full = await request("/api/state", response => {
+      if (!response.ok) throw Error(response.status);
+      return response.headers.get("X-Events-Full") === "1";
+    }, {}, probe);
+    if (attempt !== connection) return;
+    if (full) showConnection("手机连接数已满，正在重试…");
+  } catch {
+    if (attempt === connection) showConnection("无法连接电脑，请检查 Wi-Fi 和电脑端手机同步");
+  }
+  if (attempt !== connection) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, pause);
+}
 function connect() {
-  stream = new EventSource("/events");
-  stream.onopen = () => {
+  if (!activePage || expired || stream || reconnectTimer !== null) return;
+  connection++;
+  lastEvent = Date.now();
+  const source = stream = new EventSource("/events");
+  source.onopen = () => {
+    if (stream !== source) return;
+    lastEvent = Date.now();
     retry = 500;
     poiVersion = -1;
-    $("offline").hidden = true;
+    showConnection("");
+    retryImages();
+    loadSweep();
   };
-  stream.addEventListener("state", event => useState(JSON.parse(event.data)));
-  stream.addEventListener("sweep", loadSweep);
-  stream.addEventListener("pois", event => {
+  function listen(name, callback) {
+    source.addEventListener(name, event => {
+      if (stream !== source) return;
+      lastEvent = Date.now();
+      if (callback) callback(event);
+    });
+  }
+  listen("state", event => useState(JSON.parse(event.data)));
+  listen("sweep", () => loadSweep());
+  listen("ping");
+  listen("pois", event => {
     if (Number(event.data) !== poiVersion) loadPois();
-    $("offline").hidden = true;
   });
-  stream.onerror = () => {
-    stream.close();
-    $("offline").hidden = false;
-    setTimeout(connect, retry);
-    retry = Math.min(8000, retry * 2);
-  };
+  source.onerror = () => { if (stream === source) reconnect(); };
 }
+function checkConnection() {
+  if (activePage && !document.hidden && stream && Date.now() - lastEvent >= SSE_STALE_MS) reconnect();
+}
+const connectionCheck = setInterval(checkConnection, SSE_CHECK_MS);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) resetPointers();
+  else checkConnection();
+});
+function networkChanged() {
+  if (stream) reconnect();
+  else connect();
+}
+window.addEventListener("online", () => {
+  if (expired) return;
+  retryImages();
+  networkChanged();
+});
+if (navigator.connection && navigator.connection.addEventListener) {
+  navigator.connection.addEventListener("change", networkChanged);
+}
+window.addEventListener("offline", reconnect);
+window.addEventListener("pagehide", () => {
+  activePage = false;
+  disconnect();
+  resetPointers();
+  clearTimeout(sweepTimer);
+  if (sweepController) sweepController.abort();
+  if (regionController) regionController.abort();
+  clearTimeout(regionTimer);
+  if (coverageController) coverageController.abort();
+  clearTimeout(coverageTimer);
+  coverageRequest = null;
+});
+window.addEventListener("pageshow", () => {
+  if (activePage) return;
+  activePage = true;
+  regionKey = null;
+  connect();
+});
 
 async function loadPois() {
   const region = state.region;
-  if (!region) return;
+  if (!region || expired || !activePage) return;
+  clearTimeout(poiTimer);
   const request = ++poiRequest;
   try {
-    const response = await fetch("/api/pois?region=" + encodeURIComponent(region),
-                                 {signal:AbortSignal.timeout?.(5000)});
-    if (!response.ok) throw Error(response.status);
-    const payload = await response.json();
+    const payload = await jsonRequest("/api/pois?region=" + encodeURIComponent(region));
     if (request !== poiRequest || region !== state.region) return;
     poiVersion = payload.version;
     pois = payload.points;
@@ -367,20 +701,23 @@ async function loadPois() {
     updateSheet();
     needsDraw = true;
   } catch {
-    if (request === poiRequest && stream.readyState === EventSource.OPEN) setTimeout(() => {
-      if (request === poiRequest) loadPois();
-    }, 1500);
+    if (request === poiRequest && stream && stream.readyState === EventSource.OPEN) {
+      poiTimer = setTimeout(() => {
+        if (request === poiRequest && stream) loadPois();
+      }, 1500);
+    }
   }
 }
-const iconFailures = new Map();  // 图标加载失败次数：最多重试 3 次
-const UNKNOWN_CATEGORY = {icon:"other-play", group:"", color:"#586577"};
+const UNKNOWN_CATEGORY = {icon:"done", group:"", color:"#586577"};
 function category(p) { return categories[p.category] || UNKNOWN_CATEGORY; }
 function iconPath(p) {
   return "/icons/" + (p.done ? "done" : category(p).icon) + ".png?v=" + state.icons;
 }
 function updateSheet() {
+  const wasHidden = $("sheet").hidden;
   const point = selected && pois.find(p => p.id === selected);
   $("sheet").hidden = !point;
+  if (wasHidden !== $("sheet").hidden) layoutPanels();
   if (!point) return;
   const path = iconPath(point);
   if ($("pin").getAttribute("src") !== path) $("pin").src = path;
@@ -401,28 +738,32 @@ function select(id) {
 $("close").onclick = () => select(null);
 $("done").onclick = async () => {
   const point = pois.find(p => p.id === selected);
-  if (!point || pendingAction) return;
+  if (!point || pendingAction || expired || !activePage) return;
   const action = {region:state.region, id:point.id, done:!point.done};
   pendingAction = action;
   $("actionStatus").hidden = true;
   updateSheet();
   try {
-    const response = await fetch("/api/done", {
-      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(action),
-      signal:AbortSignal.timeout?.(5000)
+    await request("/api/done", response => {
+      if (response.status !== 202) throw Error(response.status);
+    }, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(action)
     });
-    if (response.status !== 202) throw Error(response.status);
     // An accepted action is applied in the next PC UI poll, then sent by SSE.
-    for (let i = 0; i < 3 && state.region === action.region; i++) {
+    for (let i = 0; i < 3 && !expired && state.region === action.region; i++) {
       const current = pois.find(p => p.id === action.id);
       if (!current || current.done === action.done) break;
-      await new Promise(resolve => setTimeout(resolve, 250 * (i + 1)));
+      await new Promise(resolve => {
+        finishDoneDelay = resolve;
+        doneTimer = setTimeout(resolve, 250 * (i + 1));
+      });
+      finishDoneDelay = null;
       await loadPois();
     }
     const current = pois.find(p => p.id === action.id);
     if (state.region === action.region && current && current.done !== action.done) throw Error();
   } catch {
-    if (state.region === action.region && selected === action.id) {
+    if (!expired && state.region === action.region && selected === action.id) {
       $("actionStatus").textContent = "未能同步完成状态，请重试";
       $("actionStatus").hidden = false;
     }
@@ -443,7 +784,7 @@ function tileLayer(level) {
     const url = "/tiles/" + state.region + "/" + level + "/" + x + "_" + y + ".jpg?v=" + state.tiles;
     visibleTiles.add(url);
     const tile = tiles.get(url);
-    if (!tile || (tile.retry && tile.retry <= performance.now())) {
+    if (imageNeedsLoad(tile)) {
       neededTiles.push(url);
     } else if (tile.image) {
       const x1 = Math.round(left + x * span), y1 = Math.round(top + y * span);
@@ -458,39 +799,111 @@ function tileLayer(level) {
     }
   }
 }
-async function loadTile(url) {
-  const tile = {};
-  tiles.set(url, tile);
+const MAX_RETRY_MS = 30000, REQUEST_TIMEOUT_MS = 7000, TILE_LIMIT = 128;
+const IMAGE_CONCURRENCY = 6, IMAGE_RETRY_MS = 2000;
+
+async function request(url, consume, options = {}, parent) {
+  if (expired) throw Error("Link expired");
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (parent) {
+    if (parent.signal.aborted) abort();
+    else parent.signal.addEventListener("abort", abort);
+  }
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  pendingRequests.set(controller, timer);
+  try {
+    const response = await fetch(url, {...options, signal:controller.signal});
+    if (controller.signal.aborted) throw Error("Request aborted");
+    if (response.status === 403) expireLink();
+    if (expired) throw Error("Link expired");
+    return await consume(response);
+  } finally {
+    clearTimeout(timer);
+    pendingRequests.delete(controller);
+    if (parent) parent.signal.removeEventListener("abort", abort);
+  }
+}
+async function readImage(response) {
+  if (!response.ok) throw Error(response.status);
+  const image = new Image(), src = URL.createObjectURL(await response.blob());
+  try {
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = reject;
+      image.src = src;
+    });
+    return image;
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+async function loadImage(cache, url) {
+  if (tileLoads >= IMAGE_CONCURRENCY) return;
+  const entry = cache.get(url) || {attempts:0};
+  cache.delete(url);
+  cache.set(url, entry);
+  entry.loading = true;
+  entry.retry = 0;
   tileLoads++;
   try {
-    const response = await fetch(url, {signal:AbortSignal.timeout?.(7000)});
-    if (response.status === 204) {
-      tile.missing = true;
-    } else {
-      if (!response.ok) throw Error(response.status);
-      const image = new Image(), src = URL.createObjectURL(await response.blob());
-      try {
-        image.src = src;
-        await image.decode();
-        tile.image = image;
-      } finally {
-        URL.revokeObjectURL(src);
-      }
-    }
+    entry.image = await request(url, response => response.status === 204 ? null : readImage(response));
+    entry.missing = !entry.image;
   } catch {
-    tile.retry = performance.now() + 3000;
-    setTimeout(() => { needsDraw = true; }, 3050);
+    const delay = Math.min(MAX_RETRY_MS, IMAGE_RETRY_MS * 2 ** entry.attempts);
+    entry.attempts = Math.min(5, entry.attempts + 1);
+    entry.retry = performance.now() + delay;
   } finally {
+    entry.loading = false;
     tileLoads--;
     needsDraw = true;
   }
 }
-function trimTiles() {
-  if (tiles.size <= 128) return;
-  for (const key of tiles.keys()) {
-    if (!visibleTiles.has(key)) tiles.delete(key);
-    if (tiles.size <= 128) break;
+let imageRetryTimer;
+function imageNeedsLoad(entry) {
+  return !entry || (!entry.loading && !entry.image && !entry.missing && entry.retry <= performance.now());
+}
+function retryImages() {
+  clearTimeout(imageRetryTimer);
+  for (const cache of [tiles, icons]) {
+    for (const entry of cache.values()) {
+      if (!entry.retry) continue;
+      entry.retry = 0;
+      entry.attempts = 0;
+    }
   }
+  needsDraw = true;
+}
+function scheduleImageRetry() {
+  clearTimeout(imageRetryTimer);
+  let next = Infinity;
+  const now = performance.now();
+  for (const url of visibleTiles) {
+    const entry = tiles.get(url);
+    if (entry && entry.retry > now) next = Math.min(next, entry.retry);
+  }
+  for (const entry of icons.values()) {
+    if (entry.retry > now) next = Math.min(next, entry.retry);
+  }
+  if (next < Infinity) imageRetryTimer = setTimeout(() => { needsDraw = true; }, Math.ceil(next - now) + 10);
+}
+function trimImages(cache, limit, preferred = null) {
+  if (cache.size <= limit) return;
+  if (preferred) {
+    for (const [key, entry] of cache) {
+      if (!entry.loading && !preferred.has(key)) cache.delete(key);
+      if (cache.size <= limit) return;
+    }
+  }
+  for (const [key, entry] of cache) {
+    if (!entry.loading) cache.delete(key);
+    if (cache.size <= limit) return;
+  }
+}
+function loadTile(url) { return loadImage(tiles, url); }
+function trimTiles() {
+  // Retain visible empty tiles too, so a large viewport does not keep requesting them.
+  trimImages(tiles, Math.max(TILE_LIMIT, visibleTiles.size + tileLoads), visibleTiles);
 }
 function drawPins() {
   const cells = new Set(), [left, top] = screen(0, 0);
@@ -506,20 +919,15 @@ function drawPins() {
     cells.add(cell);
     if (x < -14 || y < -14 || x > width + 14 || y > height + 14) return;
     const path = iconPath(p);
-    if (!icons.has(path)) {
-      const image = new Image();
-      image.onload = () => { needsDraw = true; };
-      // 偶尔一次加载失败：过一会儿从缓存里删掉，下次绘制会重试，不会一直显示成圆点。
-      image.onerror = () => {
-        const tries = (iconFailures.get(path) || 0) + 1;
-        iconFailures.set(path, tries);
-        if (tries < 3) setTimeout(() => { icons.delete(path); needsDraw = true; }, 5000 * tries);
-      };
-      image.src = path;
-      icons.set(path, image);
+    const entry = icons.get(path);
+    if (!expired && activePage && imageNeedsLoad(entry)) {
+      loadImage(icons, path);
     }
-    const image = icons.get(path);
-    if (image.naturalWidth) ctx.drawImage(image, x - 11, y - 11, 22, 22);
+    if (entry && entry.image) {
+      icons.delete(path);
+      icons.set(path, entry);
+      ctx.drawImage(entry.image, x - 11, y - 11, 22, 22);
+    }
     else {
       ctx.fillStyle = p.done ? "#525a67" : meta.color;
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.fill();
@@ -537,6 +945,7 @@ function drawPins() {
     if (p !== point) draw(p);
     if (hits.length >= 400) break;
   }
+  trimImages(icons, ICON_LIMIT);
 }
 function drawPlayer(marker) {
   const trail = state.trail || [];
@@ -549,26 +958,34 @@ function drawPlayer(marker) {
   }
   if (!marker) return;
   ctx.save();
-  ctx.translate(...screen(marker.x, marker.y));
-  ctx.fillStyle = "#f2c46d"; ctx.strokeStyle = "#fff6e0"; ctx.lineWidth = 2;
-  ctx.shadowColor = "#372514"; ctx.shadowBlur = 5;
-  ctx.beginPath();
-  if (marker.heading == null) ctx.arc(0, 0, 7, 0, Math.PI * 2);
-  else {
-    ctx.rotate(marker.heading * Math.PI / 180);
-    ctx.moveTo(0, -15); ctx.lineTo(10, 10); ctx.lineTo(0, 5); ctx.lineTo(-10, 10); ctx.closePath();
+  try {
+    ctx.translate(...screen(marker.x, marker.y));
+    ctx.fillStyle = "#f2c46d"; ctx.strokeStyle = "#fff6e0"; ctx.lineWidth = 2;
+    ctx.shadowColor = "#372514"; ctx.shadowBlur = 5;
+    ctx.beginPath();
+    if (marker.heading == null) ctx.arc(0, 0, 7, 0, Math.PI * 2);
+    else {
+      ctx.rotate(marker.heading * Math.PI / 180);
+      ctx.moveTo(0, -15); ctx.lineTo(10, 10); ctx.lineTo(0, 5); ctx.lineTo(-10, 10); ctx.closePath();
+    }
+    ctx.fill(); ctx.stroke();
+  } finally {
+    ctx.restore();
   }
-  ctx.fill(); ctx.stroke(); ctx.restore();
 }
 function frame(now) {
   // 先排下一帧：本帧任何一步出错都不会让地图永久卡住。
-  requestAnimationFrame(frame);
+  if (expired) return;
+  frameId = requestAnimationFrame(frame);
   if (canvas.clientWidth <= 0 || canvas.clientHeight <= 0) return;
-  const ratio = window.devicePixelRatio || 1;
-  if (width !== canvas.clientWidth || height !== canvas.clientHeight || dpr !== ratio) {
+  const nextWidth = canvas.clientWidth, nextHeight = canvas.clientHeight;
+  const ratio = Math.min(window.devicePixelRatio || 1, MAX_DPR,
+    Math.sqrt(MAX_CANVAS_PIXELS / (nextWidth * nextHeight)));
+  if (width !== nextWidth || height !== nextHeight || dpr !== ratio) {
     const overview = zoom === minZoom();
-    width = canvas.clientWidth; height = canvas.clientHeight; dpr = ratio;
-    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+    width = nextWidth; height = nextHeight; dpr = ratio;
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
     if (overview) zoom = minZoom();
     needsDraw = true;
   }
@@ -576,26 +993,36 @@ function frame(now) {
     needsDraw = false;
     const marker = player && markerAt(now);
     if (following && marker) center(marker.x, marker.y);
-    ctx.restore?.(); ctx.reset?.();  // 上一帧中途出错时清掉残留的 save()/变换状态
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    neededTiles = [];
-    visibleTiles.clear();
-    if (state.map_ready) {
-      const level = Math.max(0, Math.min(5, Math.floor(Math.log2(1 / (zoom * dpr)))));
-      const coarse = Math.min(5, level + 2);
-      tileLayer(coarse);
-      if (coarse !== level) tileLayer(level);
-      for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
+    if (ctx.reset) ctx.reset();
+    ctx.save();
+    try {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      neededTiles = [];
+      visibleTiles.clear();
+      if (state.map_ready) {
+        const level = Math.max(0, Math.min(5, Math.floor(Math.log2(1 / (zoom * dpr)))));
+        const coarse = Math.min(5, level + 2);
+        tileLayer(coarse);
+        if (coarse !== level) tileLayer(level);
+        for (const url of neededTiles) {
+          if (expired || !activePage || tileLoads >= IMAGE_CONCURRENCY) break;
+          loadTile(url);
+        }
+      }
+      trimTiles();
+      if (showExplored && coverage && state.map_ready) {
+        ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
+      }
+      drawRegions();
+      drawSweep();
+      drawPins();
+      drawCatches();
+      drawPlayer(marker);
+    } finally {
+      ctx.restore();
     }
-    trimTiles();
-    if (showExplored && coverage && state.map_ready) {
-      ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
-    }
-    drawSweep();
-    drawPins();
-    drawCatches();
-    drawPlayer(marker);
+    scheduleImageRetry();
   }
 }
 
@@ -603,13 +1030,22 @@ function pointer(event) { return {x:event.clientX, y:event.clientY}; }
 function pair(a, b) {
   return {x:(a.x + b.x) / 2, y:(a.y + b.y) / 2, span:Math.hypot(a.x - b.x, a.y - b.y)};
 }
+function cancelTap() {
+  if (tap) clearTimeout(tap.timer);
+  tap = null;
+}
+function resetPointers() {
+  pointers.clear();
+  moving = false;
+  cancelTap();
+}
 canvas.addEventListener("pointerdown", event => {
-  if (event.button !== 0 || pointers.size >= 2) return;
-  canvas.setPointerCapture(event.pointerId);
+  if (expired || event.button !== 0 || pointers.size >= 2) return;
+  try { canvas.setPointerCapture(event.pointerId); } catch { return; }
   const point = pointer(event);
   if (!pointers.size) moving = false;
   pointers.set(event.pointerId, {...point, origin:point});
-  if (pointers.size === 2) { moving = true; tap = null; }
+  if (pointers.size === 2) { moving = true; cancelTap(); }
 });
 canvas.addEventListener("pointermove", event => {
   const last = pointers.get(event.pointerId);
@@ -620,8 +1056,9 @@ canvas.addEventListener("pointermove", event => {
     const before = pair(last, other), after = pair(next, other);
     zoomAt(Math.max(1, after.span) / Math.max(1, before.span), before.x, before.y, after.x, after.y);
   } else if (moving || Math.hypot(next.x - last.origin.x, next.y - last.origin.y) >= 5) {
-    moving = true; tap = null;
-    center(cx - (next.x - last.x) / zoom, cy - (next.y - last.y) / zoom);
+    const previous = moving ? last : last.origin;
+    moving = true; cancelTap();
+    center(cx - (next.x - previous.x) / zoom, cy - (next.y - previous.y) / zoom);
     follow(false);
   } else return;
   pointers.set(event.pointerId, next);
@@ -629,31 +1066,40 @@ canvas.addEventListener("pointermove", event => {
 canvas.addEventListener("pointerup", event => {
   if (!pointers.delete(event.pointerId) || moving) return;
   const {x,y} = pointer(event), now = performance.now();
-  if (tap && now - tap.now < 300 && Math.hypot(tap.x - x, tap.y - y) < 25) {
-    tap = null;
+  if (tap && now - tap.now < DOUBLE_TAP_MS && Math.hypot(tap.x - x, tap.y - y) < 25) {
+    cancelTap();
     zoomAt(1.8, x, y);
     return;
   }
-  tap = {x,y,now};
+  cancelTap();
   let nearest = null, distance = 17;
   for (const hit of hits) {
     const d = Math.hypot(hit.x - x, hit.y - y);
     if (d < distance) { nearest = hit.id; distance = d; }
   }
-  select(nearest);
+  tap = {x, y, now, timer:setTimeout(() => {
+    tap = null;
+    select(nearest);
+  }, DOUBLE_TAP_MS)};
 });
-canvas.addEventListener("lostpointercapture", event => pointers.delete(event.pointerId));
-canvas.addEventListener("pointercancel", event => {
-  pointers.delete(event.pointerId);
-  tap = null;
-});
+function cancelPointer(event) {
+  if (!pointers.delete(event.pointerId)) return;
+  moving = true;
+  cancelTap();
+}
+canvas.addEventListener("lostpointercapture", cancelPointer);
+canvas.addEventListener("pointercancel", cancelPointer);
+canvas.addEventListener("contextmenu", event => event.preventDefault());
+document.addEventListener("gesturestart", event => event.preventDefault(), {passive:false});
+header.addEventListener("touchmove", event => event.preventDefault(), {passive:false});
 canvas.addEventListener("wheel", event => {
   event.preventDefault();
+  cancelTap();
   const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);
   zoomAt(Math.exp(Math.max(-1, Math.min(1, -delta * .002))), event.clientX, event.clientY);
 }, {passive:false});
 connect();
-requestAnimationFrame(frame);
+frameId = requestAnimationFrame(frame);
 </script>
 </body>
 </html>

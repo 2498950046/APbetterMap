@@ -25,11 +25,13 @@ from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
 from .overlay import OverlayWindow, WARNING
 from .poi import POIIndex, Point, enabled
-from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
+from .regions import region_revision, regions_if_ready, set_ready_listener
+from .render import (METERS_PER_PIXEL, clear_region_render_cache, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
 from .imageio import imread_any
 from .sweep import SweepTracker, delete_catch_image, save_catch_image, catch_image_path
-from .store import DRAW_COLORS, MAX_STROKES, ROUTE_LIMIT_NOTICE, UserStore, clamp_sweep_radius, overlay_defaults
+from .store import (DRAW_COLORS, MAX_STROKES, REGION_LAYER_KEYS, ROUTE_LIMIT_NOTICE, UserStore,
+                    clamp_sweep_radius, overlay_defaults)
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
@@ -41,6 +43,7 @@ TRAIL_COLORS = ("#5B4A35", "#7D6440", "#A2814B", "#C9A15A", "#EBC57A")
 TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"), ("sweep", "刷奇波"))
 CATCH_CATEGORY = "特殊奇波"
 ASSETS_README = "https://github.com/KaCarl19/APbetterMap#素材来源与免责声明"
+REGION_LAYER_LABELS = ("区域边界", "区域名称", "地图外缘")
 
 
 def geometry_on_screen(geometry):
@@ -94,6 +97,7 @@ def nearest_auto_candidate(index, fix, region, filters, done, hint):
 class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey, done_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
+        set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
         self.sweep = SweepTracker.from_data(self.store.data["sweep"])
         self.catch_root = self.store.path.parent.parent
@@ -122,6 +126,7 @@ class MapWindow:
         self.overlay.coverage = self.visible_coverage
         self.overlay.sweep = self.sweep_view
         self.overlay.catches = self.visible_catches
+        self.overlay.region_layers = self.region_layers
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
         self.sync_auto_done()
@@ -366,6 +371,14 @@ class MapWindow:
         self.current_tab = None
 
         self.hide_done = tk.BooleanVar(value=self.store.data["hide_done"])
+        region_actions = ttk.Frame(self.layers)
+        region_actions.pack(fill="x", pady=(0, 4))
+        self.region_buttons = []
+        for key, label in zip(REGION_LAYER_KEYS, REGION_LAYER_LABELS):
+            button = Pill(region_actions, lambda key=key: self.toggle_region_layer(key), label, compact=True)
+            button.pack(side="left", padx=(0, 4))
+            self.region_buttons.append(button)
+        self.sync_region_buttons()
         explore_actions = ttk.Frame(self.layers)
         explore_actions.pack(fill="x")
         self.explore_show = Pill(explore_actions, lambda: self.toggle_explore("show_explored"),
@@ -762,6 +775,19 @@ class MapWindow:
         paused = self.store.data["explore_paused"]
         self.explore_pause.update_label("继续扫图" if paused else "暂停扫图", paused)
 
+    def region_layers(self):
+        return tuple(self.store.data.get(key, True) for key in REGION_LAYER_KEYS)
+
+    def sync_region_buttons(self):
+        for button, label, enabled in zip(self.region_buttons, REGION_LAYER_LABELS, self.region_layers()):
+            button.update_label(label, enabled)
+
+    def toggle_region_layer(self, key):
+        self.store.data[key] = not self.store.data[key]
+        self.sync_region_buttons()
+        self.schedule_save()
+        self.request_draw()
+
     def toggle_explore(self, key):
         self.store.data[key] = not self.store.data[key]
         if key == "explore_paused":
@@ -1040,6 +1066,7 @@ class MapWindow:
         data = self.store.data
         self.hide_done.set(data["hide_done"])
         self.sync_explore_buttons()
+        self.sync_region_buttons()
         self.scan_meters_label.configure(text=f"{data['scan_meters']} 米")
         self.layout_sidebar()
         if C.name != data["theme"]:
@@ -2350,7 +2377,8 @@ class MapWindow:
                          fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],
                          m_per_px=METERS_PER_PIXEL[self.region], map_ready=self.region in self.maps,
                          tiles=self.lan.tile_revision, icons=self.lan.icon_revision,
-                         coverage_key=coverage_key, show_explored=self.store.data["show_explored"])
+                         coverage_key=coverage_key, show_explored=self.store.data["show_explored"],
+                         region_layers=self.region_layers(), region_revision=region_revision())
             if state != self.lan_state:
                 self.lan_state = state
                 self.lan.publish_state({**state, "t": time()})
@@ -2400,6 +2428,14 @@ class MapWindow:
             self.assets_later.pack(side="left")
             self.assets_offer.pack(side="left")
         self.place_assets_card()
+
+    def offer_region_assets(self):
+        if self.maps and not self.assets_busy and not self.assets_offer.winfo_manager() and regions_if_ready() == {}:
+            self.assets_title.configure(text="可下载区域边界")
+            self.assets_copy.configure(text="区域边界：星原档案室，约 300 KB。可先使用底图。")
+            self.assets_later.pack(side="left")
+            self.assets_offer.update_label("下载区域边界")
+            self.assets_offer.pack(side="left")
 
     def start_assets(self):
         if self.assets_busy or not self.worker.start_asset_download():
@@ -2536,6 +2572,8 @@ class MapWindow:
                     self.asset_error(payload)
                 elif event == "assets_ready":
                     clear_tiles()
+                    clear_region_render_cache()
+                    self.map_cache = self.explore_draw_key = None
                     self.overlay_revision += 1
                     if payload:
                         self.asset_error(payload)
@@ -2556,9 +2594,17 @@ class MapWindow:
                     self.pin_images.clear()
                     self.dirty_layers = True
                     self.request_draw()
+                    self.offer_region_assets()
+                elif event == "regions_ready":
+                    self.map_cache = None
+                    self.overlay_revision += 1
+                    self.dirty_layers = True
+                    self.request_draw()
+                    self.offer_region_assets()
                 elif event == "maps":
                     clear_tiles()
                     self.maps = payload
+                    self.offer_region_assets()
                     if self.lan:
                         self.lan.refresh_tiles()
                     self.marker_view = None
@@ -2684,7 +2730,8 @@ class MapWindow:
         margin = 72
         version, cells = self.visible_coverage(self.region)
         sweep_version, mask, uncovered = self.sweep_view(self.region)
-        key = data, width, height, zoom, self.region, version, sweep_version, C.name
+        layers = self.region_layers()
+        key = data, width, height, zoom, self.region, version, sweep_version, C.name, layers
         cached = self.map_cache
         if cached and cached[0] == key:
             dx = (cached[1][0]-self.center[0])*zoom
@@ -2693,7 +2740,8 @@ class MapWindow:
                 c.coords(self.map_item, cached[2]+round(dx), cached[3]+round(dy))
                 return
         visible = viewport_image(data, self.center, zoom, width+margin*2, height+margin*2,
-                                 mask, C.name, uncovered if zoom <= .2 else ())
+                                 mask, C.name, uncovered if zoom <= .2 else (),
+                                 region=self.region, region_layers=layers)
         if visible:
             image, x, y = visible
             tint_image(image, cells, self.center, zoom, width+margin*2, height+margin*2, (x, y), C.EXPLORED)
@@ -2718,7 +2766,8 @@ class MapWindow:
         zoom = self.view_zoom()
         view = self.region, self.center, zoom, width, height
         changed_view = view != self.marker_view
-        coverage_key = (self.visible_coverage(self.region)[0], self.sweep_view(self.region)[0], C.name)
+        coverage_key = (self.visible_coverage(self.region)[0], self.sweep_view(self.region)[0], C.name,
+                        self.region_layers())
         if changed_view or coverage_key != self.explore_draw_key:
             self.draw_map(self.maps.get(self.region), width, height, zoom)
             self.explore_draw_key = coverage_key

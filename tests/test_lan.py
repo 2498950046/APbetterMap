@@ -5,17 +5,19 @@ from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 import numpy as np
 from PIL import Image
 
-from bsm.lan import LanServer, is_local_ipv4
+from bsm.lan import REGION_FILE, SSE_PING_SECONDS, LanServer, is_local_ipv4
 from bsm.explore import SIDE
 from bsm.poi import Point
-from bsm.store import UserStore
+from bsm.regions import forget_regions
+from bsm.store import REGION_LAYER_KEYS, UserStore
+from bsm.ui import MapWindow
 
 
 class LocalAddressTests(unittest.TestCase):
@@ -129,6 +131,51 @@ class LanTests(unittest.TestCase):
         self.assertGreater(second["version"], first["version"])
         self.assertEqual([p["id"] for p in second["points"]], ["one"])
 
+    def test_regions_auth_and_unknown_region(self):
+        self.assert_status(403, "/api/regions?region=xysg")
+        self.login()
+        self.assert_status(404, "/api/regions?region=unknown")
+
+    @unittest.skipUnless(REGION_FILE.is_file(), "downloaded region fixture is required")
+    def test_region_asset_shape(self):
+        self.login()
+        with self.request("/api/regions?region=xysg") as response:
+            data = json.load(response)
+        self.assertEqual(set(data), {"outer", "borders", "names"})
+        for layer in ("outer", "borders"):
+            self.assertTrue(data[layer])
+            for line in data[layer]:
+                self.assertGreaterEqual(len(line), 2)
+                for x, y in line:
+                    self.assertIs(type(x), int)
+                    self.assertIs(type(y), int)
+        self.assertEqual(len(data["names"]), 5)
+        for item in data["names"]:
+            self.assertEqual(set(item), {"name", "x", "y", "w"})
+            self.assertIsInstance(item["name"], str)
+            self.assertGreater(item["w"], 0)
+
+    def test_missing_region_asset(self):
+        self.login()
+        with patch("bsm.lan.REGION_FILE", self.server.token_path.with_suffix(".missing")):
+            with self.request("/api/regions?region=xysg") as response:
+                self.assertEqual(json.load(response), dict(outer=[], borders=[], names=[]))
+
+    def test_lan_state_follows_pc_layers_and_asset_revision(self):
+        target = MapWindow.__new__(MapWindow)
+        vars(target).update(lan_start=None, lan=self.server, lan_dirty=False, lan_published=0,
+                            lan_state=None, fix=None, explore_published={}, region="xysg",
+                            heading=None, trail=[], maps={}, lan_status=Mock())
+        target.drain_lan_actions = target.sync_lan_sweep = Mock()
+        target.chip = Mock(text="等待定位")
+        target.store = Mock(data=dict(zip(REGION_LAYER_KEYS, (False, True, False)), show_explored=True))
+        target.poll_lan(1)
+        self.assertEqual(self.server.state["region_layers"], (False, True, False))
+        revision = self.server.state["region_revision"]
+        forget_regions()
+        target.poll_lan(2)
+        self.assertGreater(self.server.state["region_revision"], revision)
+
     def test_tiles_and_traversal(self):
         self.login()
         for level in (0, 1):
@@ -168,6 +215,17 @@ class LanTests(unittest.TestCase):
             self.publish(hide=True)
             self.assertEqual(response.readline(), b"event: pois\n")
             self.assertGreater(int(response.readline()[6:]), version)
+
+    def test_sse_sends_named_ping_while_idle(self):
+        self.assertLessEqual(SSE_PING_SECONDS, 15)
+        self.login()
+        with patch("bsm.lan.SSE_PING_SECONDS", .2), self.request("/events") as response:
+            for _ in range(6):
+                self.assertTrue(response.readline())
+            for _ in range(2):
+                self.assertEqual(response.readline(), b"event: ping\n")
+                self.assertEqual(response.readline(), b"data: 1\n")
+                self.assertEqual(response.readline(), b"\n")
 
     def test_port_fallback(self):
         with socket.socket() as busy:
