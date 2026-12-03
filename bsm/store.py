@@ -12,7 +12,7 @@ import uuid
 
 from . import fsutil
 from .mapdata import REGIONS, ROOT, SIZE
-from .explore import DEFAULT_SCAN_METERS, ExploreGrid, clamp_scan_meters
+from .explore import DEFAULT_SCAN_METERS, PACKED_SIZE, ExploreGrid, clamp_scan_meters
 from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
@@ -35,24 +35,37 @@ def overlay_defaults():
 
 
 def clamp_sweep_radius(value, default):
-    return round(min(200, max(5, value)), 1) if _number(value) else default
+    return clamp_scan_meters(value, default)
+
+
+DEFAULT_MOUNT_RADIUS = DEFAULT_SCAN_METERS
+DEFAULT_FOOT_RADIUS = 35
 
 
 def sweep_defaults():
-    return dict(enabled=False, visible=True, day="", strokes={}, catches=[],
-                mount_radius=100, foot_radius=35)
+    return dict(enabled=True, visible=True, day="", catches=[],
+                mount_radius=DEFAULT_MOUNT_RADIUS, foot_radius=DEFAULT_FOOT_RADIUS)
 
 
 REGION_LAYER_KEYS = ("region_borders", "region_names", "region_outer")
+MAIN_OPACITY_MIN, MAIN_OPACITY_MAX, MAIN_OPACITY_STEP = 40, 100, 10
+
+
+def clamp_main_opacity(value):
+    if not _number(value):
+        return MAIN_OPACITY_MAX
+    value = min(MAIN_OPACITY_MAX, max(MAIN_OPACITY_MIN, value))
+    return round(value / MAIN_OPACITY_STEP) * MAIN_OPACITY_STEP
 
 
 def defaults():
-    return {"done": {}, "markers": {}, "filters": {}, "auto_done": True,
+    return {"done": {}, "hidden": {}, "markers": {}, "filters": {}, "auto_done": True,
+            "special_kibo": True, "special_kibo_sound": True, "show_spawn_range": False,
             **dict.fromkeys(REGION_LAYER_KEYS, True),
-            "collapsed": False, "hide_done": False, "theme": "dark",
+            "collapsed": False, "hide_done": False, "theme": "dark", "game_icons": True,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
-            "main_topmost": False, "show_explored": True, "explore_paused": False,
-            "scan_meters": DEFAULT_SCAN_METERS, "sweep": sweep_defaults(),
+            "main_topmost": False, "main_opacity": MAIN_OPACITY_MAX,
+            "sweep": sweep_defaults(), "explore_day": "", "explored": {},
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
@@ -92,32 +105,114 @@ def _clean_markers(raw):
 DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
 MAX_STROKES, MAX_POINTS = 300, 3000
 ROUTE_LIMIT_NOTICE = f"本图路线已满 {MAX_STROKES} 条，请先删除一些"
+ROUTE_APP, ROUTE_KIND, ROUTE_VERSION = "APbetterMap", "route", 1
+ROUTE_EXTENSION = ".apbroute.json"
+ROUTE_FILE_LIMIT = 2 * 1024 * 1024
+STROKE_ID_LIMIT = 40
 
 
-def _clean_drawings(raw):
+def _clean_drawings(raw, *, strict=False):
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("路线数据格式不正确")
         return {}
     result = {}
     for region, strokes in raw.items():
         if not isinstance(region, str) or not isinstance(strokes, list):
+            if strict:
+                raise ValueError("路线数据格式不正确")
             continue
+        if strict and (region not in REGIONS or len(strokes) > MAX_STROKES):
+            raise ValueError("地图无效或路线条数超出上限")
         kept = []
         for stroke in strokes:
             if (not isinstance(stroke, dict) or not isinstance(stroke.get("id"), str)
                     or not stroke["id"] or not isinstance(stroke.get("points"), list)):
+                if strict:
+                    raise ValueError("路线格式不正确")
                 logging.warning("忽略区域 %s 的无效路线", region)
                 continue
-            points = [[float(min(8192, max(0, x))), float(min(8192, max(0, y)))]
+            if strict and (len(stroke["id"]) > STROKE_ID_LIMIT
+                           or re.search(r"[\ud800-\udfff]", stroke["id"])
+                           or not 2 <= len(stroke["points"]) <= MAX_POINTS
+                           or any(not isinstance(pt, list) or len(pt) != 2
+                                  or any(not _number(v) or not 0 <= v <= SIZE for v in pt)
+                                  for pt in stroke["points"])):
+                raise ValueError("路线编号或坐标无效，或点数超出上限")
+            points = [[float(min(SIZE, max(0, x))), float(min(SIZE, max(0, y)))]
                       for x, y in (pt for pt in stroke["points"][:MAX_POINTS]
                                    if isinstance(pt, (list, tuple)) and len(pt) == 2
                                    and _number(pt[0]) and _number(pt[1]))]
             if len(points) >= 2:
                 color = stroke.get("color") if stroke.get("color") in DRAW_COLORS else DRAW_COLORS[0]
-                kept.append({"id": stroke["id"][:40], "color": color, "points": points})
+                kept.append({"id": stroke["id"][:STROKE_ID_LIMIT], "color": color, "points": points})
             else:
                 logging.warning("忽略区域 %s 的无效路线", region)
         result[region] = kept
     return result
+
+
+def read_route_file(path):
+    with Path(path).open("rb") as file:
+        content = file.read(ROUTE_FILE_LIMIT + 1)
+    if len(content) > ROUTE_FILE_LIMIT:
+        raise ValueError("路线文件超过 2 MB")
+    try:
+        raw = json.loads(content.decode("utf-8-sig"))
+    except (ValueError, RecursionError) as error:
+        raise ValueError("文件不是有效的 UTF-8 JSON") from error
+    if isinstance(raw, dict) and type(raw.get("version")) is int:
+        if raw["version"] == ROUTE_VERSION:
+            if raw.get("app") == ROUTE_APP and raw.get("kind") == ROUTE_KIND:
+                region = raw.get("region")
+                if isinstance(region, str):
+                    return _clean_drawings({region: raw.get("strokes")}, strict=True)
+            if raw.get("kind") == EXPORT_KIND:
+                return _clean_drawings(raw.get("drawings", {}), strict=True)
+    raise ValueError("路线或进度文件的格式或版本不受支持")
+
+
+def write_route_file(path, region, strokes):
+    strokes = _clean_drawings({region: strokes})[region]
+    if len(strokes) > MAX_STROKES:
+        raise ValueError("路线条数超出上限")
+    payload = {"app": ROUTE_APP, "kind": ROUTE_KIND, "version": ROUTE_VERSION,
+               "region": region, "strokes": strokes}
+    content = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(content) > ROUTE_FILE_LIMIT:
+        raise ValueError("路线文件超过 2 MB")
+    Path(path).write_bytes(content)
+
+
+def merge_route_strokes(current, incoming):
+    """Return the strokes to append, plus counts for full and duplicate entries."""
+    existing = {stroke["id"] for stroke in current}
+    original_ids = {stroke["id"] for stroke in incoming}
+    source = {}
+    added = []
+    full = duplicates = 0
+    for stroke in incoming:
+        stroke_id = stroke["id"]
+        variants = source.setdefault(stroke_id, [])
+        if stroke in variants:
+            duplicates += 1
+            continue
+        variants.append(stroke)
+        if len(variants) > 1:
+            # Stable IDs let re-imports recognize distinct strokes sharing a file ID.
+            identity = json.dumps(stroke, sort_keys=True, separators=(",", ":"))
+            stroke_id = uuid.uuid5(uuid.NAMESPACE_OID, identity).hex
+            while stroke_id in original_ids:
+                stroke_id = uuid.uuid5(uuid.NAMESPACE_OID, stroke_id).hex
+            stroke = dict(stroke, id=stroke_id)
+        if stroke_id in existing:
+            duplicates += 1
+        elif len(current) + len(added) >= MAX_STROKES:
+            full += 1
+        else:
+            added.append(stroke)
+            existing.add(stroke_id)
+    return added, full, duplicates
 
 
 def _clean_sweep(raw):
@@ -132,38 +227,6 @@ def _clean_sweep(raw):
     day = raw.get("day")
     if isinstance(day, str) and (re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or day == ""):
         result["day"] = day
-    strokes = raw.get("strokes")
-    if isinstance(strokes, dict):
-        cleaned = {}
-        for region, reg_strokes in strokes.items():
-            if region not in REGIONS or not isinstance(reg_strokes, list):
-                continue
-            kept_strokes = []
-            total = 0
-            for stroke in reg_strokes:
-                if not isinstance(stroke, list):
-                    continue
-                kept_pts = []
-                for pt in stroke:
-                    if total >= 20000:
-                        break
-                    if (isinstance(pt, (list, tuple)) and len(pt) in (2, 3)
-                            and _number(pt[0]) and _number(pt[1])):
-                        px = round(min(float(SIZE), max(0.0, float(pt[0]))), 1)
-                        py = round(min(float(SIZE), max(0.0, float(pt[1]))), 1)
-                        if len(pt) == 3 and _number(pt[2]):
-                            r_m = round(min(200.0, max(5.0, float(pt[2]))), 1)
-                            kept_pts.append([px, py] if abs(r_m - 100.0) < 0.05 else [px, py, r_m])
-                        else:
-                            kept_pts.append([px, py])
-                        total += 1
-                if kept_pts:
-                    kept_strokes.append(kept_pts)
-                if total >= 20000:
-                    break
-            if kept_strokes:
-                cleaned[region] = kept_strokes
-        result["strokes"] = cleaned
     catches = raw.get("catches")
     if isinstance(catches, list):
         kept_catches = []
@@ -212,28 +275,39 @@ def _clean_sweep(raw):
     return result
 
 
-DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
-MAX_STROKES, MAX_POINTS = 300, 3000
-ROUTE_LIMIT_NOTICE = f"本图路线已满 {MAX_STROKES} 条，请先删除一些"
-
-
 def sanitize(raw):
     """把任意 JSON 内容整理成合法的用户数据；不合法的单项丢掉，不影响其他项。"""
     data = defaults()
     if not isinstance(raw, dict):
         return data
-    data["sweep"] = _clean_sweep(raw.get("sweep"))
+    raw_sweep = raw.get("sweep")
+    sweep = data["sweep"] = _clean_sweep(raw_sweep)
+    if isinstance(raw.get("explore_paused"), bool):
+        sweep["enabled"] = not raw["explore_paused"]
+    if isinstance(raw.get("show_explored"), bool):
+        sweep["visible"] = raw["show_explored"]
+    old_radius = clamp_scan_meters(raw.get("scan_meters"))
+    if sweep["mount_radius"] == DEFAULT_MOUNT_RADIUS and old_radius != DEFAULT_SCAN_METERS:
+        sweep["mount_radius"] = old_radius
+    day = raw.get("explore_day")
+    if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        data["explore_day"] = day
+    explored = raw.get("explored")
+    if isinstance(explored, dict):
+        data["explored"] = {region: value for region, value in explored.items()
+                            if region in REGIONS and isinstance(value, str)
+                            and len(value) <= PACKED_SIZE * 2}
     data["done"] = _clean_done(raw.get("done"))
+    data["hidden"] = _clean_done(raw.get("hidden"))
+    data["main_opacity"] = clamp_main_opacity(raw.get("main_opacity"))
     data["markers"] = _clean_markers(raw.get("markers"))
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
-    for key in ("collapsed", "hide_done", "main_topmost", "show_explored", "explore_paused", "auto_done",
-                *REGION_LAYER_KEYS):
+    for key in ("collapsed", "hide_done", "main_topmost", "auto_done",
+                "game_icons", "special_kibo", "special_kibo_sound", "show_spawn_range", *REGION_LAYER_KEYS):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
-    if "scan_meters" in raw:
-        data["scan_meters"] = clamp_scan_meters(raw["scan_meters"])
     if raw.get("theme") in ("dark", "light"):
         data["theme"] = raw["theme"]
     lan = raw.get("lan")
@@ -285,11 +359,11 @@ def _read_profile(path):
 
 class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
-        self.explored = {}
         self.path = Path(path)
         self.backup = self.path.with_name(self.path.name + ".bak")
         self.notice = ""  # 启动时若发生过恢复，这里给界面一句中文提示
         self.data = defaults()
+        self.explored = {}
         broken = None
         try:
             self.data = sanitize(_read_profile(self.path))
@@ -318,6 +392,38 @@ class UserStore:
                 self.notice += "，写回失败"
         logging.warning(self.notice)
 
+    def explore_grid(self, region):
+        if region not in self.explored:
+            grid = self.explored[region] = ExploreGrid()
+            grid.merge(self.data["explored"].get(region))
+        return self.explored[region]
+
+    def ensure_explore_day(self, today):
+        day = self.data["explore_day"]
+        if day == today:
+            return False
+        if not day:
+            # Import existing PNGs once. The dated profile becomes authoritative.
+            for region in REGIONS:
+                legacy = ExploreGrid(self.path.parent / "explored" / f"{region}.png")
+                self.explore_grid(region).merge(legacy.export())
+        else:
+            self.data["explored"].clear()
+            for grid in self.explored.values():
+                grid.reset()
+        self.data["explore_day"] = today
+        return True
+
+    def snapshot_explored(self):
+        for region, grid in self.explored.items():
+            if grid.save_due is not None:
+                encoded = grid.export()
+                if encoded:
+                    self.data["explored"][region] = encoded
+                else:
+                    self.data["explored"].pop(region, None)
+        return self.data["explored"]
+
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # 先把上一份完好的存档留作备份，再原子替换。
@@ -332,7 +438,10 @@ class UserStore:
                 pass
             finally:
                 fsutil.discard(staging)
+        self.snapshot_explored()
         self._write_primary()
+        for grid in self.explored.values():
+            grid.save_due = None
 
     def _write_primary(self):
         temporary = None
@@ -350,6 +459,21 @@ class UserStore:
 
     def done(self, region):
         return set(self.data["done"].get(region, ()))
+
+    def replace_done(self, region, ids):
+        if ids:
+            self.data["done"][region] = sorted(ids)
+        else:
+            self.data["done"].pop(region, None)
+
+    def hidden(self, region):
+        return set(self.data["hidden"].get(region, ()))
+
+    def hide_point(self, region, point_id):
+        self.data["hidden"][region] = sorted(self.hidden(region) | {point_id})
+
+    def restore_hidden(self, region):
+        self.data["hidden"].pop(region, None)
 
     def toggle(self, region, point_id):
         done = point_id not in self.done(region)
@@ -378,21 +502,15 @@ class UserStore:
         return entry
 
     # —— 进度导出 / 导入 ——
-    def explore_grid(self, region):
-        if region not in REGIONS:
-            raise ValueError("unknown coverage region")
-        if region not in self.explored:
-            self.explored[region] = ExploreGrid(self.path.parent / "explored" / f"{region}.png")
-        return self.explored[region]
-
     def export_to(self, path):
+        from .sweep import sweep_day_key
+        self.ensure_explore_day(sweep_day_key())
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
                    "done": self.data["done"], "markers": self.data["markers"],
                    "auto_done": self.data["auto_done"],
                    "drawings": self.data["drawings"],
-                   "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]},
-                   "explored": {region: encoded for region in REGIONS
-                                if (encoded := self.explore_grid(region).export())}}
+                   "explore_day": self.data["explore_day"], "explored": self.snapshot_explored(),
+                   "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]}}
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return sum(map(len, self.data["done"].values())), sum(map(len, self.data["markers"].values()))
 
@@ -405,21 +523,26 @@ class UserStore:
         return self.import_data(raw)
 
     def has_progress(self):
-        return (bool(self.data["sweep"]["catches"])
-                or any(any(self.data[key].values()) for key in PROGRESS_KEYS)
-                or any(self.explore_grid(region).cells.any() for region in REGIONS))
+        return (bool(self.data["sweep"]["catches"] or self.data["explored"])
+                or any(grid.cells.any() for grid in self.explored.values())
+                or any(any(self.data[key].values()) for key in PROGRESS_KEYS))
 
     def import_data(self, raw, *, adopt_settings=False):
         if not isinstance(raw, dict) or raw.get("kind") not in (EXPORT_KIND, None):
             raise ValueError("不是本软件导出的进度文件")
+        from .sweep import sweep_day_key
         incoming = sanitize(raw)
+        today = sweep_day_key()
+        self.ensure_explore_day(today)
         adopt_settings = adopt_settings and not self.has_progress()
         if self.path.exists():
             shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.before-import-{_stamp()}"))
         new_done = new_markers = 0
         self.import_routes_full = False
         if adopt_settings:
-            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep"}:
+            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep", "explore_day", "explored"}:
+                if key in ("hidden", "main_opacity", "special_kibo", "special_kibo_sound") and key not in raw:
+                    continue
                 if key == "overlay":
                     self.data[key].update(incoming[key])
                 else:
@@ -457,11 +580,8 @@ class UserStore:
         ids = {entry["id"] for entry in sweep["catches"]}
         sweep["catches"].extend(dict(entry, image="") for entry in incoming["sweep"]["catches"]
                                 if entry["id"] not in ids)
+        if incoming["explore_day"] in ("", today):
+            for region, encoded in incoming["explored"].items():
+                self.explore_grid(region).merge(encoded)
         self.save()
-        explored = raw.get("explored")
-        if isinstance(explored, dict):
-            for region in REGIONS.keys() & explored.keys():
-                grid = self.explore_grid(region)
-                grid.merge(explored[region])
-                grid.save()
         return new_done, new_markers

@@ -21,6 +21,7 @@ from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
+from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
@@ -32,6 +33,7 @@ from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
 SEARCH_TIMEOUT_MIN = 10
+MOUNT_SAMPLE_INTERVAL = .25
 SEARCH_TIMEOUT_MULTIPLIER = 5
 SEARCH_TIMEOUT_GRACE = 15
 WORKER_RETRY_JOIN = .1
@@ -85,6 +87,8 @@ class LiveWorker:
         self.stop = Event()
         self.sweep_active = Event()
         self.auto_done_options = False, None
+        self.special_kibo_enabled = True
+        self.special_kibo_failed = False
         self.asset_stop = Event()
         self.asset_thread = None
         self.asset_results = SimpleQueue()
@@ -362,6 +366,10 @@ class LiveWorker:
         previous_state = None
         previous_window = (None, None, None)
         sweep = SweepSampler(capture, self.events)
+        kibo_monitor = special_kibo.SpecialKiboMonitor()
+        kibo_template = None
+        kibo_scaled = {}
+        next_kibo_sample = 0
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -439,9 +447,25 @@ class LiveWorker:
                 tracker = Tracker(matcher, effective)
                 epoch += 1
                 last_frame = None
+            if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
+                kibo_monitor.reset()
+                next_kibo_sample = 0
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
+            if (self.special_kibo_enabled and not self.special_kibo_failed
+                    and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
+                next_kibo_sample = start + special_kibo.DETECT_INTERVAL
+                try:
+                    if kibo_template is None:
+                        kibo_template = special_kibo.load_template()
+                    hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
+                    if kibo_monitor.update(hit, start):
+                        logging.info("特殊奇波提醒 分数 %.2f", score)
+                        self.events.put(("special_kibo", start))
+                except Exception:
+                    self.special_kibo_failed = True
+                    logging.exception("特殊奇波提醒出错")
             was_visible = tracker.visible
             was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
@@ -523,11 +547,8 @@ class LiveWorker:
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if "刷奇波识别" not in self.sampling_paused:
-                args = start, snapshot, fix if located else None, generation
-                if self.sweep_active.is_set():
-                    self.sample_optional("刷奇波识别", sweep.sample, *args)
-                elif sweep.active:
-                    self.sample_optional("刷奇波识别", sweep.reset)
+                self.sample_optional("刷奇波识别", sweep.sample, start, snapshot,
+                                     fix if located else None, generation, self.sweep_active.is_set())
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation, self.auto_done_options)
             period = 1 if capture_state == "未找到游戏" else self.period
@@ -602,42 +623,32 @@ class SweepSampler:
 
     def reset(self):
         self.active = False
-        self.keys = None
-        self.pressed_until = -1
         self.anchor = None
         self.next_mount = self.next_catch = 0
         self.mount.reset()
         self.catch.reset()
 
-    def sample(self, now, snapshot, fix, generation):
+    def sample(self, now, snapshot, fix, generation, recording=True):
         hwnd, client, _ = snapshot
         context = hwnd, client[2:] if client else None, generation
         if context != self.context:
             self.context = context
             self.reset()
-        keys = self.capture.character_keys()
-        if keys is None or not client:
+        if not client or (fix is None and self.capture.character_keys() is None):
             if self.active:
                 self.reset()
             return
-        down, tapped = keys
-        if self.keys is not None and (down - self.keys or (tapped and not down)):
-            self.pressed_until = now + 1
-        self.keys = down
-        if not self.active:
-            self.active = True
-            self.ocr.initialize()
+        self.active = True
         if fix is not None:
-            if now >= self.next_mount:
-                self.next_mount = now + .25
+            if recording and now >= self.next_mount:
+                self.next_mount = now + MOUNT_SAMPLE_INTERVAL
                 hud = self.capture.grab_client(mount_only=True)
                 if hud is not None:
                     self.mount.update(detect_mount_state(hud, client[2:]))
             self.catch.reset()
             self.anchor = now, fix
-            pressed = now <= self.pressed_until
-            self.pressed_until = -1
-            self.events.put(("sweep_fix", (generation, fix, self.mount.state.mounted, pressed, now)))
+            if recording:
+                self.events.put(("sweep_fix", (generation, fix, self.mount.state.mounted, now)))
             return
         if self.ocr.unavailable or not self.anchor or now < self.next_catch:
             return

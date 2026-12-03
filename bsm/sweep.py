@@ -1,5 +1,6 @@
-"""刷奇波覆盖追踪：100 米半径覆盖掩膜、15 秒扫描间隔触发、每日凌晨 4 点刷新、奇波/首领与特殊奇波抓捕统计。"""
+"""Daily sweep coverage and special catch records."""
 from datetime import datetime, timedelta
+from functools import lru_cache
 import logging
 import math
 from pathlib import Path
@@ -10,22 +11,52 @@ import uuid
 import cv2
 import numpy as np
 
+from .explore import ExploreGrid, cell_point, playable_mask, scan_radius
 from .imageio import imwrite_any
 from .mapdata import ROOT, SIZE
-from .render import METERS_PER_PIXEL
-from .store import BEIJING, _clean_sweep
+from .render import METERS_PER_PIXEL, PALETTES, spawn_overlay_png
+from .store import BEIJING, DEFAULT_FOOT_RADIUS, DEFAULT_MOUNT_RADIUS, _clean_sweep
 
-SWEEP_RADIUS_METERS = 100.0
-SWEEP_FOOT_RADIUS_METERS = 35.0
-SCAN_INTERVAL_SECONDS = 15.0
+SPAWN_RANGE_METERS = 40
+SWEEP_RADIUS_METERS = DEFAULT_MOUNT_RADIUS
+SWEEP_FOOT_RADIUS_METERS = DEFAULT_FOOT_RADIUS
+FIX_GAP_SECONDS = 2
+VERSION_INTERVAL_SECONDS = 0.25
 MASK_SCALE = 4
 MASK_SIZE = SIZE // MASK_SCALE
-MAX_POINTS_PER_REGION = 20000
+RESET_HOUR_BEIJING = 4
 
 KIBO_CATEGORIES = frozenset({"可捕捉奇波", "奇波候选出生位置"})
 BOSS_CATEGORIES = frozenset({"地区首领"})
 EGG_CATEGORIES = frozenset({"奇波蛋", "奇波蛋刷新候选"})
 TARGET_CATEGORIES = KIBO_CATEGORIES | BOSS_CATEGORIES
+
+
+@lru_cache(maxsize=6)
+def spawn_mask(region, index):
+    """Use the unfiltered POI index as the revision of the source file."""
+    mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
+    if region in METERS_PER_PIXEL:
+        shift = 8
+        unit = (1 << shift) / MASK_SCALE
+        radius = round(radius_px(region, SPAWN_RANGE_METERS) * unit)
+        for point in index.points:
+            if point.category in KIBO_CATEGORIES:
+                cv2.circle(mask, (round(point.x * unit), round(point.y * unit)),
+                           radius, 255, -1, shift=shift)
+    mask.setflags(write=False)
+    return mask
+
+
+@lru_cache(maxsize=6)
+def spawn_layer(region, index):
+    mask = spawn_mask(region, index)
+    return mask, {theme: spawn_overlay_png(mask, theme) for theme in PALETTES}
+
+
+@lru_cache(maxsize=6)
+def playable_area(region, index):
+    return playable_mask(index.points, scan_radius(region))
 
 
 def sweep_day_key(now=None):
@@ -35,7 +66,7 @@ def sweep_day_key(now=None):
         dt = dt.replace(tzinfo=BEIJING)
     else:
         dt = dt.astimezone(BEIJING)
-    return (dt - timedelta(hours=4)).strftime("%Y-%m-%d")
+    return (dt - timedelta(hours=RESET_HOUR_BEIJING)).strftime("%Y-%m-%d")
 
 
 def _time_text(now=None):
@@ -50,27 +81,6 @@ def _time_text(now=None):
 def radius_px(region, radius_m=SWEEP_RADIUS_METERS):
     """返回指定区域对应半径（默认 100 米）的地图像素半径。"""
     return float(radius_m) / METERS_PER_PIXEL[region]
-
-
-def _point_radius(pt):
-    if len(pt) >= 3:
-        return round(min(200.0, max(5.0, float(pt[2]))), 1)
-    return SWEEP_RADIUS_METERS
-
-
-def _clean_point(pt):
-    x, y = float(pt[0]), float(pt[1])
-    if len(pt) >= 3:
-        r_m = round(min(200.0, max(5.0, float(pt[2]))), 1)
-        if abs(r_m - SWEEP_RADIUS_METERS) >= 0.05:
-            return [x, y, r_m]
-    return [x, y]
-
-
-def _mask_point(x, y):
-    mx = max(0, min(MASK_SIZE - 1, round(x / MASK_SCALE)))
-    my = max(0, min(MASK_SIZE - 1, round(y / MASK_SCALE)))
-    return mx, my
 
 
 def _safe_stem(label):
@@ -136,181 +146,124 @@ def delete_catch_image(rel_path, root=None):
 
 
 class SweepTracker:
-    """记录当日刷奇波覆盖与抓捕记录，并维护 100 米覆盖掩膜。"""
+    """Daily yellow explore coverage and special catch records."""
 
-    def __init__(self, enabled=False, visible=True,
-                 day=None, strokes=None, catches=None,
-                 mount_radius=SWEEP_RADIUS_METERS, foot_radius=SWEEP_FOOT_RADIUS_METERS):
-        self.enabled = bool(enabled)
-        self.visible = bool(visible)
+    def __init__(self, enabled=True, visible=True, day=None, catches=None,
+                 mount_radius=SWEEP_RADIUS_METERS, foot_radius=SWEEP_FOOT_RADIUS_METERS,
+                 store=None):
+        self.enabled = enabled
+        self.visible = visible
         self.mount_radius = mount_radius
         self.foot_radius = foot_radius
         self.day = day or sweep_day_key()
-        self.strokes = {}
-        if isinstance(strokes, dict):
-            for region, reg_strokes in strokes.items():
-                if not isinstance(region, str) or not isinstance(reg_strokes, list):
-                    continue
-                cleaned = [
-                    [_clean_point(pt) for pt in stroke]
-                    for stroke in reg_strokes if isinstance(stroke, list) and stroke
-                ]
-                if cleaned:
-                    self.strokes[region] = cleaned
         self.catches = [dict(entry) for entry in catches] if isinstance(catches, list) else []
-        self.masks = {}
+        self.store = store
+        self.grids = store.explored if store else {}
         self.version = 0
-        self._last_region = None
-        self._last_scan_mono = None
+        self._area_cache = {}
+        self._last_fix = None
+        self._last_version_mono = -math.inf
+        self._pending_coverage = False
+        self._cleared_today = None
 
     @classmethod
-    def from_data(cls, raw, now=None):
-        today = sweep_day_key(now)
+    def from_data(cls, raw, now=None, *, store=None):
         raw = _clean_sweep(raw)
-        return cls(enabled=raw["enabled"], visible=raw["visible"], day=today,
-                   strokes=raw["strokes"] if raw["day"] == today else {},
-                   catches=raw["catches"], mount_radius=raw["mount_radius"],
-                   foot_radius=raw["foot_radius"])
+        tracker = cls(enabled=raw["enabled"], visible=raw["visible"], day=sweep_day_key(now),
+                      catches=raw["catches"], mount_radius=raw["mount_radius"],
+                      foot_radius=raw["foot_radius"], store=store)
+        tracker.ensure_fresh_day(now)
+        return tracker
 
     def to_data(self):
-        return {
-            "enabled": self.enabled,
-            "visible": self.visible,
-            "day": self.day,
-            "mount_radius": self.mount_radius,
-            "foot_radius": self.foot_radius,
-            "strokes": {
-                region: [[list(pt) for pt in stroke] for stroke in reg_strokes if stroke]
-                for region, reg_strokes in self.strokes.items() if reg_strokes
-            },
-            "catches": [dict(entry) for entry in self.catches],
-        }
+        return dict(enabled=self.enabled, visible=self.visible, day=self.day,
+                    mount_radius=self.mount_radius, foot_radius=self.foot_radius,
+                    catches=[dict(entry) for entry in self.catches])
+
+    def grid(self, region):
+        if self.store is not None:
+            return self.store.explore_grid(region)
+        if region not in self.grids:
+            self.grids[region] = ExploreGrid()
+        return self.grids[region]
 
     def ensure_fresh_day(self, now=None):
         today = sweep_day_key(now)
-        if today == self.day:
+        store_changed = self.store is not None and self.store.ensure_explore_day(today)
+        if today == self.day and not store_changed:
             return False
         self.day = today
-        self.strokes.clear()
-        self.masks.clear()
-        self._last_scan_mono = None
+        if self.store is None:
+            for grid in self.grids.values():
+                grid.reset()
+        self._cleared_today = None
+        self._last_fix = None
+        self._last_version_mono = -math.inf
+        self._pending_coverage = False
         self.version += 1
         return True
+
+    def break_segment(self):
+        self._last_fix = None
 
     def set_enabled(self, value):
-        value = bool(value)
-        if value == self.enabled:
-            return False
-        self.enabled = value
-        if value:
-            self.visible = True
-        self._last_scan_mono = None
-        self.version += 1
-        return True
+        if value != self.enabled:
+            self.enabled = value
+            self._last_fix = None
+            self.version += 1
 
     def set_visible(self, value):
-        value = bool(value)
-        if value == self.visible:
-            return False
-        self.visible = value
-        self.version += 1
-        return True
-
-    def scan_remaining(self, mono=None):
-        if self._last_scan_mono is None:
-            return None
-        t = perf_counter() if mono is None else mono
-        return max(0.0, SCAN_INTERVAL_SECONDS - (t - self._last_scan_mono))
-
-    def _mask_radius(self, region, radius_m=SWEEP_RADIUS_METERS):
-        return max(1, round(radius_px(region, radius_m) / MASK_SCALE))
-
-    def _rasterize(self, region):
-        reg_strokes = self.strokes.get(region)
-        if not reg_strokes or region not in METERS_PER_PIXEL:
-            return None
-        mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
-        for stroke in reg_strokes:
-            if not stroke:
-                continue
-            r = self._mask_radius(region, _point_radius(stroke[0]))
-            prev = _mask_point(stroke[0][0], stroke[0][1])
-            cv2.circle(mask, prev, r, 255, -1)
-            for pt in stroke[1:]:
-                pr = self._mask_radius(region, _point_radius(pt))
-                curr = _mask_point(pt[0], pt[1])
-                cv2.line(mask, prev, curr, 255, max(1, 2 * pr))
-                cv2.circle(mask, curr, pr, 255, -1)
-                prev = curr
-        self.masks[region] = mask
-        return mask
-
-    def _ensure_mask(self, region):
-        mask = self.masks.get(region)
-        if mask is None:
-            mask = self._rasterize(region)
-            if mask is None:
-                mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
-                self.masks[region] = mask
-        return mask
-
-    def stamp_scan(self, region, x, y, now=None, mono=None, radius_m=SWEEP_RADIUS_METERS):
-        """在指定位置标记一次扫描圆（骑乘 100 米 / 步行 35 米）。"""
-        did_reset = self.ensure_fresh_day(now)
-        if not self.enabled or region not in METERS_PER_PIXEL:
-            return did_reset
-        t = perf_counter() if mono is None else mono
-        px = round(min(float(SIZE), max(0.0, float(x))), 1)
-        py = round(min(float(SIZE), max(0.0, float(y))), 1)
-        r_m = round(min(200.0, max(5.0, float(radius_m))), 1)
-        pt = [px, py] if abs(r_m - SWEEP_RADIUS_METERS) < 0.05 else [px, py, r_m]
-        reg_strokes = self.strokes.setdefault(region, [])
-        total = sum(len(stroke) for stroke in reg_strokes)
-        if total >= MAX_POINTS_PER_REGION:
-            self._last_scan_mono = t
-            self._last_region = region
-            return did_reset
-
-        if reg_strokes and len(reg_strokes[-1]) == 1:
-            prev = reg_strokes[-1][0]
-            if (math.hypot(px - prev[0], py - prev[1]) * METERS_PER_PIXEL[region] < 2.0
-                    and r_m <= _point_radius(prev)):
-                self._last_scan_mono = t
-                self._last_region = region
-                return did_reset
-
-        mask = self._ensure_mask(region)
-        reg_strokes.append([pt])
-        cv2.circle(mask, _mask_point(px, py), self._mask_radius(region, r_m), 255, -1)
-        self._last_scan_mono = t
-        self._last_region = region
-        self.version += 1
-        return True
-
-    def record(self, region, x, y, now=None, mono=None, scan_triggered=False, radius_m=SWEEP_RADIUS_METERS):
-        t = perf_counter() if mono is None else mono
-        did_reset = self.ensure_fresh_day(now)
-        if not self.enabled or region not in METERS_PER_PIXEL:
-            return did_reset
-        due = (scan_triggered
-               or self._last_scan_mono is None
-               or self._last_region != region
-               or (t - self._last_scan_mono >= SCAN_INTERVAL_SECONDS))
-        if due:
-            return self.stamp_scan(region, x, y, now=now, mono=t, radius_m=radius_m) or did_reset
-        return did_reset
-
-    def clear(self, region=None):
-        if region is None:
-            had_data = bool(self.strokes or self.masks)
-            self.strokes.clear()
-            self.masks.clear()
-        else:
-            had_data = bool(self.strokes.pop(region, None)) or (self.masks.pop(region, None) is not None)
-        self._last_scan_mono = None
-        if had_data:
+        if value != self.visible:
+            self.visible = value
             self.version += 1
-        return had_data
+
+    def flush_coverage(self, mono=None):
+        t = perf_counter() if mono is None else mono
+        if not self._pending_coverage or t - self._last_version_mono < VERSION_INTERVAL_SECONDS:
+            return False
+        self._pending_coverage = False
+        self._last_version_mono = t
+        self.version += 1
+        return True
+
+    def record(self, region, x, y, now=None, mono=None, *, mounted=False):
+        reset = self.ensure_fresh_day(now)
+        if not self.enabled or region not in METERS_PER_PIXEL:
+            self._last_fix = None
+            return reset
+        t = perf_counter() if mono is None else mono
+        grid = self.grid(region)
+        point = x, y
+        last = self._last_fix
+        previous = last[1] if last and last[0] == region and t - last[2] <= FIX_GAP_SECONDS else point
+        radius = scan_radius(region, self.mount_radius if mounted else self.foot_radius)
+        version = grid.version
+        grid.mark_segment(previous, point, radius)
+        self._last_fix = region, point, t
+        self._pending_coverage |= grid.version != version
+        return self.flush_coverage(t) or reset
+
+    def can_undo_clear(self, region):
+        return self._cleared_today is not None and self._cleared_today[0] == region
+
+    def clear(self, region):
+        grid = self.grid(region)
+        encoded = grid.export()
+        if not encoded:
+            return False
+        self._cleared_today = region, encoded
+        grid.reset()
+        self._last_fix = None
+        self.version += 1
+        return True
+
+    def undo_clear(self, region):
+        if not self.can_undo_clear(region):
+            return False
+        self.grid(region).merge(self._cleared_today[1])
+        self._cleared_today = None
+        self.version += 1
+        return True
 
     def add_catch(self, region, x, y, name="", prefix="", shiny=False, source="auto", image="", now=None, catch_id=None):
         self.ensure_fresh_day(now)
@@ -372,21 +325,18 @@ class SweepTracker:
             "variant": sum(1 for c in catches if c.get("prefix") == "异色"),
         }
 
-    def mask(self, region):
-        mask = self.masks.get(region)
-        if mask is not None:
-            return mask
-        return self._rasterize(region)
-
-    def is_covered(self, region, x, y):
-        mask = self.mask(region)
-        if mask is None:
-            return False
-        mx, my = _mask_point(x, y)
-        return bool(mask[my, mx])
+    def area_fraction(self, region, index):
+        if index is None or region not in METERS_PER_PIXEL:
+            return None
+        key = self.version, index
+        cached = self._area_cache.get(region)
+        if cached is None or cached[0] != key:
+            cached = key, self.grid(region).fraction(playable_area(region, index))
+            self._area_cache[region] = cached
+        return cached[1]
 
     def stats(self, region, points, origin=None):
-        mask = self.mask(region)
+        cells = self.grid(region).cells
         kc = kt = bc = bt = ec = et = 0
         uncovered = []
         for p in points:
@@ -396,11 +346,8 @@ class SweepTracker:
             in_egg = cat in EGG_CATEGORIES
             if not (in_kibo or in_boss or in_egg):
                 continue
-            if mask is None:
-                covered = False
-            else:
-                mx, my = _mask_point(p.x, p.y)
-                covered = bool(mask[my, mx])
+            mx, my = cell_point(p.x, p.y)
+            covered = bool(cells[my, mx])
             if in_kibo:
                 kt += 1
                 if covered:

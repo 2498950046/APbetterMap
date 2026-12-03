@@ -14,7 +14,6 @@ from unittest.mock import Mock, patch
 
 from app import LiveWorker
 from bsm import config, mapdata, migrate, overlay, ui, widgets
-from bsm.explore import MAX_SCAN_METERS, MIN_SCAN_METERS
 from bsm.locator import Fix
 from bsm.poi import POIIndex, Point
 from bsm.store import ROUTE_LIMIT_NOTICE, UserStore
@@ -61,8 +60,8 @@ class FakeLan:
         self.actions = SimpleQueue()
         self.publish_state = Mock()
         self.publish_pois = Mock()
-        self.publish_explore = Mock()
         self.publish_sweep = Mock()
+        self.publish_explore = Mock()
         self.refresh_tiles = Mock()
         self.refresh_icons = Mock()
 
@@ -129,22 +128,39 @@ class UISmokeTests(unittest.TestCase):
         from bsm.sweep import save_catch_image
 
         window = self.win
+        window.set_region(REGION)
         window.show_tab("sweep")
-        window.toggle_sweep()
+        controls = ("扫图", "显示已扫区域", "清空今日", "刷新范围")
+        self.assertTrue(all(self.pills(window.sweep_tab, label) for label in controls))
+        self.assertFalse(any(self.pills(window.layers, label) for label in
+                             (*controls, "暂停扫图", "扫描半径", "清空本图扫图记录")))
+        self.assertTrue(self.worker.sweep_active.is_set())
+        self.press(window.sweep_record)
+        self.assertFalse(self.worker.sweep_active.is_set())
+        self.press(window.sweep_record)
         self.assertTrue(self.worker.sweep_active.is_set())
         window.change_sweep_radius("foot_radius", 5)
         self.assertEqual(window.sweep.foot_radius, 40)
         self.assertTrue(window.sweep.record(REGION, FIX.x, FIX.y))
         window.sweep_changed()
-        self.assertIsNotNone(window.sweep_view(REGION)[1])
+        self.assertIsNotNone(window.explore_view(REGION)[1])
         window.toggle_sweep_visibility()
-        self.assertIsNone(window.sweep_view(REGION)[1])
-        self.assertIsNone(window.overlay.sweep(REGION)[1])
+        self.assertIsNone(window.explore_view(REGION)[1])
+        self.assertIsNone(window.overlay.coverage(REGION)[1])
         window.toggle_sweep_visibility()
-        color = C.SWEEP
+        self.assertIn("每天 04:00（北京时间）清空", window.sweep_info.cget("text"))
+        with patch.object(ui.messagebox, "askyesno", return_value=False):
+            self.click(window.sweep_tab, "清空今日")
+        self.assertTrue(window.sweep.grid(REGION).cells.any())
+        with patch.object(ui.messagebox, "askyesno", return_value=True):
+            self.click(window.sweep_tab, "清空今日")
+        self.assertFalse(window.sweep.grid(REGION).cells.any())
+        self.press(window.sweep_undo_clear)
+        self.assertTrue(window.sweep.grid(REGION).cells.any())
+        color = C.EXPLORED
         with patch.object(ui, "dark_title"):
             window.toggle_theme()
-        self.assertNotEqual(C.SWEEP, color)
+        self.assertNotEqual(C.EXPLORED, color)
         window.manual_catch("星彩", False)
         record = window.sweep.today_catches()[0]
         record["image"] = save_catch_image(np.zeros((120, 200, 3), np.uint8), record["day"],
@@ -391,7 +407,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertFalse(w.search_map_only)
         self.assertFalse(w.search_map_filter.winfo_manager())
 
-    def test_sidebar_completion_and_explore(self):
+    def test_sidebar_completion(self):
         w = self.win
         self.load_point()
         self.locate()
@@ -415,25 +431,6 @@ class UISmokeTests(unittest.TestCase):
         self.assertTrue(w.hide_done.get())
         w.filters.activate()
         self.assertFalse(w.hide_done.get())
-        for button, key in ((w.explore_show, "show_explored"), (w.explore_pause, "explore_paused")):
-            prior = w.store.data[key]
-            self.press(button)
-            self.assertNotEqual(w.store.data[key], prior)
-            self.press(button)
-        for label, bound in (("−", MIN_SCAN_METERS), ("+", MAX_SCAN_METERS)):
-            for _ in range(20):
-                self.click(w.layers, label)
-            self.assertEqual(w.store.data["scan_meters"], bound)
-            self.assertEqual(w.scan_meters_label.cget("text"), f"{bound} 米")
-        grid = w.store.explore_grid(REGION)
-        self.assertTrue(grid.cells.any())
-        self.press(w.explore_clear)
-        self.assertTrue(grid.cells.any())
-        self.assertEqual(w.explore_clear.label, "再点一次确认")
-        self.press(w.explore_clear)
-        self.assertFalse(grid.cells.any())
-        self.assertIsNone(w.explore_confirm)
-
         self.select(w.tab_bar, "search")
         w.search_entry.insert(0, POINT.name[:2])
         self.assertEqual(w.search_list.points, [POINT])
@@ -559,7 +556,8 @@ class UISmokeTests(unittest.TestCase):
         old.mkdir()
         (old / "app.py").touch()
         previous = UserStore(old / "data" / "user.json")
-        previous.data.update(theme="light", scan_meters=140)
+        previous.data["theme"] = "light"
+        previous.data["sweep"]["mount_radius"] = 140
         previous.set_done(REGION, "old-point", True)
         previous.save()
         for action in ("不用了", "导入"):
@@ -575,7 +573,7 @@ class UISmokeTests(unittest.TestCase):
             self.assertIsNone(w.migration_card)
             self.assertTrue(config.load()["migration_handled"])
         self.assertIn("old-point", w.store.done(REGION))
-        self.assertEqual(w.scan_meters_label.cget("text"), "140 米")
+        self.assertEqual(w.sweep_radii["mount_radius"].cget("text"), "140 米")
         self.assertEqual(C.name, "light")
         self.emit(("loading", "正在准备地图"))
         self.assertEqual(w.loading_card.winfo_manager(), "place")

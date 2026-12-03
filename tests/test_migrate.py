@@ -129,7 +129,10 @@ class MigrationTests(unittest.TestCase):
         other = UserStore(self.root / "merge" / "user.json")
         other.set_done("xysg", "current", True)
         other.add_marker("xysg", "新标记", 20, 10)
-        other.explore_grid("xysg").mark(320, 160, 16)
+        old_grid = ExploreGrid(other.path.parent / "explored" / "xysg.png")
+        old_grid.mark(320, 160, 16)
+        old_grid.save()
+        old_coverage = old_grid.path.read_bytes()
         self.assertFalse(migrate.should_discover(other, {}))
         self.assertEqual(other.import_data(payload, adopt_settings=True), (1, 1))
         other = UserStore(other.path)
@@ -137,8 +140,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(len(other.markers("xysg")), 2)
         self.assertEqual(other.data["drawings"]["xysg"][0]["id"], "route")
         self.assertFalse(other.data["hide_done"])
-        self.assertTrue(other.explore_grid("xysg").cells[10, 10])
-        self.assertTrue(other.explore_grid("xysg").cells[10, 20])
+        self.assertEqual(old_grid.path.read_bytes(), old_coverage)
         self.assertEqual(snapshot(), before)
 
     def test_dismissal_persists_and_suppresses_empty_profile_prompt(self):

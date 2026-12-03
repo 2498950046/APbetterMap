@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import logging
+import sys
 import threading
 from pathlib import Path
 
@@ -21,6 +22,7 @@ GAP_PIXELS = 40
 SIMPLIFY_PIXELS = 8
 BORDER_SIMPLIFY_PIXELS = 6
 MAX_COORDINATE = 2 * SIZE
+TILE_OR_NATIVE = ("xysg", "fls", "xll")
 
 
 @dataclass(frozen=True, eq=False)
@@ -226,14 +228,73 @@ def _warn_once(path):
     logging.warning("无法读取区域边界素材：%s", path, exc_info=True)
 
 
+def _asset_root():
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1])) / "assets"
+
+
+GAME_BOUNDARY_FILE = _asset_root() / "game_boundary.json"
+MAX_BOUNDARY_POINTS = 5000
+
+
+@lru_cache(maxsize=2)
+def load_game_boundary(path=GAME_BOUNDARY_FILE):
+    """游戏大地图上的红色边界（从录屏提取，z7 画布坐标）。返回 {region: (polygon,)}；缺失/损坏返回 {}。"""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        result = {}
+        for region, points in payload["regions"].items():
+            if region not in TILE_OR_NATIVE or not 3 <= len(points) <= MAX_BOUNDARY_POINTS:
+                continue
+            polygon = np.asarray(points, dtype=np.int32).reshape(-1, 2)
+            if np.abs(polygon).max() > MAX_COORDINATE or not cv2.contourArea(polygon):
+                continue
+            polygon.setflags(write=False)
+            result[region] = (polygon,)
+        return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        logging.warning("无法读取游戏边界：%s", path, exc_info=True)
+        return {}
+
+
+BOUNDARY_CLIP_SLACK = 6  # 画布像素：区域分界线超出游戏边界这么多以内仍保留
+
+
+def _clip_borders(borders, outer):
+    """区域分界线只保留在游戏边界以内的部分（探索区域数据比实际可走范围大）。"""
+    contour = outer[0].astype(np.float32)
+    clipped = []
+    for line in borders:
+        run = []
+        for point in line:
+            if cv2.pointPolygonTest(contour, (float(point[0]), float(point[1])), True) >= -BOUNDARY_CLIP_SLACK:
+                run.append(point)
+                continue
+            if len(run) >= 2:
+                clipped.append(np.asarray(run, dtype=line.dtype))
+            run = []
+        if len(run) >= 2:
+            clipped.append(np.asarray(run, dtype=line.dtype))
+    return tuple(clipped)
+
+
+def _with_game_boundary(result):
+    """「地图外缘」改用游戏里的红色边界；区域划分/名称仍来自探索区域数据。"""
+    for region, outer in load_game_boundary().items():
+        current = result.get(region)
+        borders = _clip_borders(current.borders, outer) if current else ()
+        result[region] = RegionMap(current.regions if current else (), outer, borders)
+    return result
+
+
 @lru_cache(maxsize=4)
 def load_regions(path=REGION_FILE, revision=None):
     try:
-        return {region: _geometry(outlines) for region, outlines in
-                decode_regions(Path(path).read_text(encoding="utf-8")).items()}
+        result = {region: _geometry(outlines) for region, outlines in
+                  decode_regions(Path(path).read_text(encoding="utf-8")).items()}
     except (OSError, ValueError, RecursionError, OverflowError, cv2.error):
         _warn_once(path)
-        return {}
+        result = {}
+    return _with_game_boundary(result)
 
 
 # 首次计算边界约 0.3–0.5 秒/张图：放到后台线程，界面先出图，算好后再画边界。

@@ -10,13 +10,12 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 
 import numpy as np
 
+from bsm.explore import cell_point
 from bsm.lan import LanServer
 from bsm.poi import Point
 from bsm.render import METERS_PER_PIXEL, viewport_image
 from bsm.store import BEIJING, UserStore, sanitize, sweep_defaults
 from bsm.sweep import (
-    SCAN_INTERVAL_SECONDS,
-    SWEEP_FOOT_RADIUS_METERS,
     SWEEP_RADIUS_METERS,
     SweepTracker,
     delete_catch_image,
@@ -45,16 +44,16 @@ class SweepDayTests(unittest.TestCase):
         tracker = SweepTracker(enabled=True, visible=False, day=sweep_day_key(day1))
         self.assertTrue(tracker.record("xysg", 1000, 1000, now=day1, mono=10.0))
         tracker.add_catch("xysg", 1000, 1000, name="异色小夜蝠", prefix="异色", shiny=True, now=day1)
-        self.assertTrue(tracker.is_covered("xysg", 1000, 1000))
+        self.assertTrue(tracker.grid("xysg").cells[cell_point(1000, 1000)[::-1]])
         self.assertEqual(len(tracker.catches), 1)
 
         self.assertFalse(tracker.ensure_fresh_day(now=day1 + timedelta(minutes=5)))
         self.assertTrue(tracker.ensure_fresh_day(now=day2))
         self.assertEqual(tracker.day, "2026-12-02")
-        self.assertEqual(tracker.strokes, {})
+        self.assertFalse(tracker.grid("xysg").cells.any())
         self.assertEqual(tracker.today_catches(), [])
         self.assertEqual(len(tracker.catches), 1)
-        self.assertFalse(tracker.is_covered("xysg", 1000, 1000))
+        self.assertFalse(tracker.grid("xysg").cells.any())
         self.assertTrue(tracker.enabled)
         self.assertFalse(tracker.visible)
 
@@ -66,7 +65,7 @@ class SweepDayTests(unittest.TestCase):
                          "name": "星彩", "prefix": "星彩", "shiny": False, "source": "auto"}],
         }, now=day2)
         self.assertEqual(reloaded.day, "2026-12-02")
-        self.assertEqual(reloaded.strokes, {})
+        self.assertFalse(reloaded.grid("xysg").cells.any())
         self.assertEqual(reloaded.today_catches(), [])
         self.assertEqual(len(reloaded.catches), 1)
         self.assertTrue(reloaded.enabled)
@@ -78,59 +77,6 @@ class SweepRecordingTests(unittest.TestCase):
     def test_radius_pixels_match_hundred_meters(self):
         for region in ("xysg", "fls", "xll"):
             self.assertAlmostEqual(radius_px(region), SWEEP_RADIUS_METERS / METERS_PER_PIXEL[region])
-
-    def test_scan_mode_cooldown_and_manual_trigger(self):
-        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
-        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
-
-        # First fix stamps a circle immediately.
-        self.assertTrue(tracker.record("xysg", 1000, 1000, now=now, mono=10.0))
-        self.assertAlmostEqual(tracker.scan_remaining(12.0), SCAN_INTERVAL_SECONDS - 2.0)
-
-        # Walking 250m within 15s without切人 does NOT stamp intermediate coverage.
-        mid_x = 1000 + 250 * px_per_m
-        self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.0))
-        self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
-
-        # Brief fix loss does not reset 15s scan cooldown.
-        self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.5))
-
-        # Triggering 1/2/3 stamps immediately and resets cooldown.
-        far_x = 1000 + 500 * px_per_m
-        self.assertTrue(tracker.record("xysg", far_x, 1000, now=now, mono=16.0, scan_triggered=True))
-        self.assertTrue(tracker.is_covered("xysg", far_x, 1000))
-        self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
-
-        # Triggering again within 2m resets cooldown without adding a duplicate point.
-        self.assertFalse(tracker.record("xysg", far_x + px_per_m, 1000, now=now, mono=18.0, scan_triggered=True))
-        self.assertEqual(len(tracker.strokes["xysg"]), 2)
-        self.assertAlmostEqual(tracker.scan_remaining(20.0), SCAN_INTERVAL_SECONDS - 2.0)
-
-        # Switching region stamps immediately without waiting for remaining cooldown.
-        self.assertTrue(tracker.record("fls", 1200, 1200, now=now, mono=20.0))
-        self.assertTrue(tracker.is_covered("fls", 1200, 1200))
-
-        # Waiting >= 15s stamps automatically on next fix.
-        after_x = 1000 + 750 * px_per_m
-        self.assertTrue(tracker.record("fls", after_x, 1200, now=now, mono=36.0))
-        self.assertTrue(tracker.is_covered("fls", after_x, 1200))
-
-    def test_unmounted_35m_and_mounted_100m_upgrade(self):
-        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
-        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
-
-        # Unmounted records 35m radius: covers 25m away, does NOT cover 60m away.
-        self.assertTrue(tracker.record("xysg", 2000, 2000, now=now, mono=10.0, radius_m=SWEEP_FOOT_RADIUS_METERS))
-        self.assertEqual(tracker.strokes["xysg"][-1], [[2000.0, 2000.0, 35.0]])
-        self.assertTrue(tracker.is_covered("xysg", 2000 + 25 * px_per_m, 2000))
-        self.assertFalse(tracker.is_covered("xysg", 2000 + 60 * px_per_m, 2000))
-
-        # Mounting up at the same position (< 2m) upgrades to 100m without being skipped by dedup.
-        self.assertTrue(tracker.record("xysg", 2000, 2000, now=now, mono=12.0,
-                                       scan_triggered=True, radius_m=SWEEP_RADIUS_METERS))
-        self.assertTrue(tracker.is_covered("xysg", 2000 + 60 * px_per_m, 2000))
 
     def test_catches_add_upgrade_undo_and_summary(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
@@ -214,7 +160,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         self.assertEqual(cleaned["mount_radius"], 200)
         self.assertEqual(cleaned["foot_radius"], 5)
         self.assertEqual(cleaned["day"], "2026-12-02")
-        self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0, 35.0], [0.0, 8192.0]]]})
+        self.assertNotIn("strokes", cleaned)
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "user.json"
@@ -245,11 +191,11 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             self.assertTrue(latest.is_file())
             self.assertFalse(first.exists())
 
-    def test_viewport_image_composites_sweep_mask_and_uncovered_dots(self):
+    def test_viewport_image_composites_explore_grid_and_uncovered_dots(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
         tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
         tracker.record("fls", 200, 200, now=now)
-        mask = tracker.mask("fls")
+        cells = tracker.grid("fls").cells
         data = SimpleNamespace(
             display={8: np.full((1024, 1024, 3), 40, dtype=np.uint8)},
         )
@@ -258,7 +204,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         themes = []
         for theme in ("dark", "light"):
             image, x, y = viewport_image(data, (400, 400), 0.1, 160, 160,
-                                         sweep_mask=mask, theme_name=theme, uncovered=uncovered)
+                                         explored=cells, theme_name=theme, uncovered=uncovered)
             self.assertEqual(image.mode, "RGB")
             arr = np.asarray(image)
             self.assertFalse(np.all(arr == 40))
@@ -284,7 +230,7 @@ class SweepLanTests(unittest.TestCase):
     def test_api_sweep_get_post_and_sse(self):
         with self.opener.open(Request(self.base + "/api/sweep?region=xysg"), timeout=3) as resp:
             initial = json.load(resp)
-        self.assertFalse(initial["enabled"])
+        self.assertTrue(initial["enabled"])
         self.assertEqual(initial["version"], 0)
 
         headers = {"Content-Type": "application/json"}

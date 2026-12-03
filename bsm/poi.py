@@ -14,6 +14,32 @@ from .mapdata import NATIVE, ROOT, SIZE
 
 FILES = {"xysg": "tc-100000.js", "fls": "tc-101000.js", "xll": "tc-200000.js"}
 ICONS = ROOT / "maps" / "poi" / "icons"
+GAME_ICON_DIR = "game"
+GAME_ICON_MAX_SIZE = 512
+GAME_ICONS = {
+    "宝箱": "mapnode_firstchest",
+    "宝箱刷新候选": "mapnode_box",
+    "传送设施": "mapnode_csd",
+    "传送点": "mapnode_csd",
+    "星脉节点": "mapnode_csd",
+    "出生与传送落点": "mapnode_cjcsd",
+    "星律": "mapnode_oculus",
+    "乌咪": "mapnode_wumi",
+    "探索挑战": "mapnode_playable_01",
+    "挑战": "mapnode_playable_01",
+    "奇波解谜": "mapnode_playable_02",
+    "解谜(雷)": "mapnode_playable_02",
+    "解谜(风)": "mapnode_playable_02",
+    "解谜(水)": "mapnode_playable_02",
+    "奇波蛋": "mapnode_kiboegg",
+    "奇波蛋刷新候选": "mapnode_kiboegg",
+    "建筑修复点": "build_hud_repair",
+    "地区首领": "mapnode_boss_02",
+    "信件": "mapnode_pamiletter",
+    "商店": "mapnode_npcshop_grocery",
+    "采集物": "mapnode_picking",
+    "闪光调查点": "mapnode_jihuisuo",
+}
 # 图标、颜色、默认可见、分类标签
 GROUPS = (
     ("chest", "#9C5A00", True, "宝箱"),
@@ -91,6 +117,21 @@ def valid_point(point):
                     for key in ("lng", "lat")))
 
 
+TELEPORT_LABEL = "传送设施"
+TELEPORT_TARGET_LABEL = "出生与传送落点"
+
+
+def point_category(point):
+    """「传送设施」里没有 expandId 的点（无名「传送点」、过图口）不是游戏地图上能解锁的传送点（星脉/简易节点都有 expandId），
+    归到默认隐藏的「出生与传送落点」，避免一个传送点旁边又多画一个。"""
+    label = point["categoryLabel"]
+    raw = point.get("raw")
+    # 「新芽山谷」这类区域交界的过图口也没有 expandId，同样不是传送点。
+    if label == TELEPORT_LABEL and isinstance(raw, dict) and not raw.get("expandId"):
+        return TELEPORT_TARGET_LABEL
+    return label
+
+
 class POIIndex:
     def __init__(self, points):
         self.points = tuple(points)
@@ -113,7 +154,7 @@ class POIIndex:
                 logging.warning("忽略区域 %s 的无效点位", region)
                 continue
             points.append(Point(str(p["id"]), p.get("displayName") or p["categoryLabel"],
-                                p["categoryLabel"], p["map"]["lng"] + offset,
+                                point_category(p), p["map"]["lng"] + offset,
                                 height - p["map"]["lat"] + offset))
         return cls(points)
 

@@ -78,15 +78,16 @@ p { margin:4px 0 0; color:var(--muted) }
   <strong id="region">地图</strong>
   <span id="status" role="status">正在连接</span>
   <button id="follow" aria-pressed="true">跟随</button>
-  <button id="explore" aria-label="扫图记录" aria-pressed="true">扫图</button>
+  <button id="sweepVisibility" aria-label="显示已扫区域" aria-pressed="false">已扫区域</button>
   <button id="sweepButton" aria-expanded="false">刷奇波</button>
   <button id="theme" aria-label="切换主题" aria-pressed="false">◐</button>
 </header>
 <section id="sweepPanel" aria-label="刷奇波" hidden>
   <p id="sweepStats" role="status"></p>
-  <button id="sweepRecord">记录</button>
-  <button id="sweepVisibility">显示覆盖</button>
+  <button id="sweepRecord" aria-pressed="false">扫图</button>
+  <button id="spawnVisibility" title="压暗不会刷新奇波的区域（刷新点周围 40 米）" aria-pressed="false">刷新范围</button>
   <button id="sweepClear">清空今日</button>
+  <button id="sweepUndoClear" disabled>撤销清空</button>
   <div id="sweepCatches"></div>
 </section>
 <div id="offline" role="status" hidden>连接已断开</div>
@@ -165,18 +166,18 @@ try {
   const savedTheme = localStorage.getItem("theme");
   if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
 } catch {}
-function syncTheme() {
-  $("theme").setAttribute("aria-pressed",
-    String((root.dataset.theme || (systemTheme.matches ? "dark" : "light")) === "dark"));
+function currentTheme() {
+  return root.dataset.theme || (systemTheme.matches ? "dark" : "light");
 }
-if (systemTheme.addEventListener) systemTheme.addEventListener("change", syncTheme);
-else systemTheme.addListener(syncTheme);
+function syncTheme() {
+  $("theme").setAttribute("aria-pressed", String(currentTheme() === "dark"));
+}
 syncTheme();
 $("theme").onclick = () => {
-  const current = root.dataset.theme || (systemTheme.matches ? "dark" : "light");
+  const current = currentTheme();
   root.dataset.theme = current === "dark" ? "light" : "dark";
   try { localStorage.setItem("theme", root.dataset.theme); } catch {}
-  syncTheme();
+  refreshSpawnTheme();
 };
 
 function screen(x, y) {
@@ -314,15 +315,12 @@ function drawRegions() {
   }
 }
 
-const SWEEP_RETRY_MS = 1500;
-let sweep = null, sweepRequest = 0, sweepController, sweepBusy = false, sweepTimer;
-let showExplored, coverage = null, coverageRequest = null, coverageTimer, coverageController;
-
+let coverage = null, coverageRequest = null, coverageTimer, coverageController;
 async function loadCoverage() {
   // 带上区域：切换区域时旧区域的图片晚到，不会画到新区域上。
   if (expired || !activePage) return;
-  const key = state.region + ":" + JSON.stringify(state.coverage_key);
-  if (!showExplored || !state.coverage_key || coverageRequest === key) return;
+  const key = state.region + ":" + JSON.stringify(sweep?.coverage_key);
+  if (!sweep?.visible || !sweep?.coverage_key || coverageRequest === key) return;
   coverageRequest = key;
   clearTimeout(coverageTimer);
   if (coverageController) coverageController.abort();
@@ -341,12 +339,66 @@ async function loadCoverage() {
   }
 }
 
-$("explore").onclick = () => {
-  showExplored = !showExplored;
-  $("explore").setAttribute("aria-pressed", String(showExplored));
-  loadCoverage();
+const SWEEP_RETRY_MS = 1500;
+let sweep = null, sweepRequest = 0, sweepController, sweepBusy = false, sweepTimer;
+let spawnLayer = null;
+let spawnLoad = null;
+
+function refreshSpawnTheme() {
+  syncTheme();
+  loadSpawnLayer(state.region, sweep?.spawn_key);
   needsDraw = true;
-};
+}
+if (systemTheme.addEventListener) systemTheme.addEventListener("change", refreshSpawnTheme);
+else systemTheme.addListener(refreshSpawnTheme);
+
+async function loadSpawnLayer(region, revision) {
+  const theme = currentTheme();
+  const key = revision && region + ":" + revision + ":" + theme;
+  if (spawnLayer?.key === key || spawnLoad?.key === key) return;
+  if (spawnLoad) spawnLoad.controller.abort();
+  spawnLayer = spawnLoad = null;
+  if (!key) return;
+  const controller = new AbortController();
+  const pending = spawnLoad = {key, controller};
+  const url = "/api/spawn?region=" + encodeURIComponent(region) +
+    "&v=" + encodeURIComponent(revision) + "&theme=" + encodeURIComponent(theme);
+  try {
+    const image = await request(url, readImage, {}, controller);
+    if (spawnLoad === pending && activePage && !expired && state.region === region &&
+        sweep?.spawn_key === revision) {
+      spawnLayer = {key, image};
+      needsDraw = true;
+    }
+  } catch {
+    if (spawnLoad === pending && activePage && !expired) {
+      sweepTimer = setTimeout(loadSweep, SWEEP_RETRY_MS);
+    }
+  } finally {
+    if (spawnLoad === pending) spawnLoad = null;
+  }
+}
+
+function drawSpawnLayer() {
+  if (!state.map_ready || !sweep?.spawn_key || !spawnLayer) return;
+  const [x, y] = screen(0, 0);
+  const key = [x, y, zoom, dpr, canvas.width, canvas.height].join(":");
+  if (!spawnLayer.viewport) spawnLayer.viewport = document.createElement("canvas");
+  const viewport = spawnLayer.viewport;
+  if (spawnLayer.viewKey !== key) {
+    if (viewport.width !== canvas.width) viewport.width = canvas.width;
+    if (viewport.height !== canvas.height) viewport.height = canvas.height;
+    const painter = viewport.getContext("2d");
+    painter.clearRect(0, 0, viewport.width, viewport.height);
+    const side = SIZE * zoom * dpr;
+    painter.drawImage(spawnLayer.image, x * dpr, y * dpr, side, side);
+    spawnLayer.viewKey = key;
+  }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(viewport, 0, 0);
+  ctx.restore();
+}
 
 async function loadSweep(delay = SWEEP_RETRY_MS) {
   if (!state.region || expired || !activePage) return;
@@ -357,12 +409,20 @@ async function loadSweep(delay = SWEEP_RETRY_MS) {
   try {
     const data = await jsonRequest("/api/sweep?region=" + encodeURIComponent(state.region), controller);
     if (controller.signal.aborted || request !== sweepRequest) return;
+    if (sweep?.day !== data.day || !data.visible || !data.coverage_key) coverage = null;
+    if (!data.visible || !data.coverage_key) {
+      if (coverageController) coverageController.abort();
+      coverageRequest = null;
+    }
     sweep = data;
+    loadCoverage();
+    $("spawnVisibility").setAttribute("aria-pressed", String(!!sweep.show_spawn_range));
+    loadSpawnLayer(state.region, sweep.spawn_key);
     const [kc, kt] = sweep.stats.kibo, [bc, bt] = sweep.stats.boss;
     const covered = kc + bc, total = kt + bt;
     const summary = sweep.catch_summary;
-    const pct = total ? Math.round(100 * covered / total) + "%" : "—";
-    $("sweepStats").textContent = `点位覆盖 ${pct} · ${covered}/${total} · 今日特殊奇波 ${summary.total}`;
+    const pct = sweep.area_fraction == null ? "—" : Math.round(100 * sweep.area_fraction) + "%";
+    $("sweepStats").textContent = `今日已扫 ${pct}（${state.region_name}）· 点位覆盖 ${covered}/${total} · 每天 04:00（北京时间）清空 · 今日特殊奇波 ${summary.total} · 异色 ${summary.variant} · 星彩 ${summary.star} · 闪光 ${summary.shiny}`;
     const catches = document.createDocumentFragment();
     for (const record of sweep.catches) {
       const button = document.createElement("button");
@@ -376,8 +436,9 @@ async function loadSweep(delay = SWEEP_RETRY_MS) {
     }
     $("sweepCatches").textContent = "";
     $("sweepCatches").appendChild(catches);
-    $("sweepRecord").textContent = sweep.enabled ? "暂停记录" : "记录";
-    $("sweepVisibility").textContent = sweep.visible ? "隐藏覆盖" : "显示覆盖";
+    $("sweepUndoClear").disabled = !sweep.can_undo_clear || sweepBusy;
+    $("sweepRecord").setAttribute("aria-pressed", String(sweep.enabled));
+    $("sweepVisibility").setAttribute("aria-pressed", String(sweep.visible));
     needsDraw = true;
   } catch {
     if (!controller.signal.aborted && !expired && activePage && !sweep) {
@@ -390,7 +451,8 @@ async function sweepAction(action) {
   if (!state.region || sweepBusy || expired || !activePage) return;
   const region = state.region;
   sweepBusy = true;
-  for (const id of ["sweepRecord", "sweepVisibility", "sweepClear"]) $(id).disabled = true;
+  $("sweepUndoClear").disabled = true;
+  for (const id of ["sweepRecord", "sweepVisibility", "spawnVisibility", "sweepClear"]) $(id).disabled = true;
   try {
     await request("/api/sweep", response => {
       if (!response.ok) throw Error(response.status);
@@ -402,7 +464,8 @@ async function sweepAction(action) {
     if (!expired && region === state.region) $("sweepStats").textContent = "刷奇波设置更新失败";
   } finally {
     sweepBusy = false;
-    for (const id of ["sweepRecord", "sweepVisibility", "sweepClear"]) $(id).disabled = false;
+    $("sweepUndoClear").disabled = !sweep?.can_undo_clear;
+    for (const id of ["sweepRecord", "sweepVisibility", "spawnVisibility", "sweepClear"]) $(id).disabled = false;
   }
 }
 $("sweepButton").onclick = () => {
@@ -410,9 +473,12 @@ $("sweepButton").onclick = () => {
   panel.hidden = !panel.hidden;
   $("sweepButton").setAttribute("aria-expanded", String(!panel.hidden));
   if (!panel.hidden) loadSweep();
+  needsDraw = true;
 };
+$("sweepUndoClear").onclick = () => sweepAction("undo_clear");
 $("sweepRecord").onclick = () => sweepAction("toggle");
 $("sweepVisibility").onclick = () => sweepAction("visibility");
+$("spawnVisibility").onclick = () => sweepAction("spawn");
 let clearTimer;
 function resetSweepClear() {
   clearTimeout(clearTimer);
@@ -432,56 +498,23 @@ $("sweepClear").onclick = () => {
 
 function drawSweep() {
   if (!sweep) return;
-  if (sweep.visible) {
-    if (!state.m_per_px) return;
-    ctx.save();
-    try {
-      ctx.fillStyle = ctx.strokeStyle = sweep.color || "#65F0C3";
-      ctx.globalAlpha = .26;
-      ctx.lineCap = "round";
-      const scale = zoom / state.m_per_px;
-      ctx.beginPath();
-      for (const stroke of sweep.strokes) {
-        for (let i = 0; i < stroke.length; i++) {
-          const [px, py, radius = 100] = stroke[i];
-          const [x, y] = screen(px, py);
-          const r = radius * scale;
-          ctx.moveTo(x + r, y);
-          ctx.arc(x, y, r, 0, Math.PI * 2);
-        }
-      }
-      ctx.fill();
-      for (const stroke of sweep.strokes) {
-        for (let i = 1; i < stroke.length; i++) {
-          const [x, y] = screen(...stroke[i - 1]);
-          const [a, b] = screen(...stroke[i]);
-          ctx.lineWidth = 2 * (stroke[i][2] || 100) * scale;
-          ctx.beginPath();
-          ctx.moveTo(x, y);
-          ctx.lineTo(a, b);
-          ctx.stroke();
-        }
-      }
-      ctx.globalAlpha = 1;
-      if ((sweep.enabled || sweep.strokes.length) && zoom <= .2) {
-        for (const [px, py, boss] of sweep.uncovered || []) {
-          const [x, y] = screen(px, py);
-          ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
-          ctx.beginPath();
-          ctx.arc(x, y, 3, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    } finally {
-      ctx.restore();
-    }
+  if (sweep.visible && coverage && state.map_ready) {
+    ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
+  }
+  if ($("sweepPanel").hidden || zoom > .2) return;
+  for (const [px, py, boss] of sweep.uncovered || []) {
+    const [x, y] = screen(px, py);
+    ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fill();
   }
 }
 function drawCatches() {
   if (!sweep) return;
   ctx.save();
   try {
-    ctx.fillStyle = sweep.color || "#65F0C3";
+    ctx.fillStyle = sweep.catch_color || "#FFD978";
     for (const record of sweep.catches) {
       const [x, y] = screen(record.x, record.y);
       ctx.beginPath();
@@ -506,13 +539,15 @@ function useState(next) {
     pois = [];
     categories = {};
     poiVersion = -1;
-    sweep = null;
-    resetSweepClear();
-    $("sweepStats").textContent = "正在加载…";
-    $("sweepCatches").textContent = "";
     if (coverageController) coverageController.abort();
     clearTimeout(coverageTimer);
     coverage = coverageRequest = null;
+    sweep = null;
+    $("sweepUndoClear").disabled = true;
+    loadSpawnLayer(state.region, null);
+    resetSweepClear();
+    $("sweepStats").textContent = "正在加载…";
+    $("sweepCatches").textContent = "";
   }
   const now = performance.now();
   const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
@@ -522,17 +557,12 @@ function useState(next) {
   } : null;
   state = next;
   loadRegions();
-  if (showExplored === undefined) {
-    showExplored = state.show_explored ?? true;
-    $("explore").setAttribute("aria-pressed", String(showExplored));
-  }
-  loadCoverage();
   if (firstFix && state.fix) {
     if (following) follow(true);
     firstFix = false;
   }
   $("region").textContent = state.region_name;
-  $("status").textContent = state.state;
+  $("status").textContent = state.notice || state.state;
   $("status").dataset.level = state.state === "已定位" ? "ok" :
     /^(搜索中|跟踪中)/.test(state.state) ? "wait" : "off";
   if (regionChanged) { loadPois(); loadSweep(); }
@@ -572,8 +602,9 @@ function expireLink() {
   clearInterval(connectionCheck);
   cancelAnimationFrame(frameId);
   clearTimeout(regionTimer);
-  clearTimeout(coverageTimer);
   clearTimeout(sweepTimer);
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
   clearTimeout(poiTimer);
   clearTimeout(imageRetryTimer);
   clearTimeout(doneTimer);
@@ -672,12 +703,12 @@ window.addEventListener("pagehide", () => {
   disconnect();
   resetPointers();
   clearTimeout(sweepTimer);
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
+  coverageRequest = null;
   if (sweepController) sweepController.abort();
   if (regionController) regionController.abort();
   clearTimeout(regionTimer);
-  if (coverageController) coverageController.abort();
-  clearTimeout(coverageTimer);
-  coverageRequest = null;
 });
 window.addEventListener("pageshow", () => {
   if (activePage) return;
@@ -711,7 +742,9 @@ async function loadPois() {
 const UNKNOWN_CATEGORY = {icon:"done", group:"", color:"#586577"};
 function category(p) { return categories[p.category] || UNKNOWN_CATEGORY; }
 function iconPath(p) {
-  return "/icons/" + (p.done ? "done" : category(p).icon) + ".png?v=" + state.icons;
+  const meta = category(p);
+  const key = p.done ? (state.game_icons && meta.game_icon ? meta.icon + "-done" : "done") : meta.icon;
+  return "/icons/" + key + ".png?v=" + state.icons;
 }
 function updateSheet() {
   const wasHidden = $("sheet").hidden;
@@ -926,7 +959,8 @@ function drawPins() {
     if (entry && entry.image) {
       icons.delete(path);
       icons.set(path, entry);
-      ctx.drawImage(entry.image, x - 11, y - 11, 22, 22);
+      const size = Math.max(22, entry.image.naturalWidth);
+      ctx.drawImage(entry.image, x - size / 2, y - size / 2, size, size);
     }
     else {
       ctx.fillStyle = p.done ? "#525a67" : meta.color;
@@ -1011,9 +1045,7 @@ function frame(now) {
         }
       }
       trimTiles();
-      if (showExplored && coverage && state.map_ready) {
-        ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
-      }
+      drawSpawnLayer();
       drawRegions();
       drawSweep();
       drawPins();

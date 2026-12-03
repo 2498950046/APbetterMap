@@ -39,7 +39,8 @@ def assignment(entries):
 
 class RegionTests(unittest.TestCase):
     def test_missing_corrupt_and_recursive_files_log_once(self):
-        with TemporaryDirectory() as directory, patch.object(regions.logging, "warning") as warn:
+        with (TemporaryDirectory() as directory, patch.object(regions.logging, "warning") as warn,
+              patch.object(regions, "load_game_boundary", return_value={})):
             for i, payload in enumerate((None, "unsupported", "window.RegionExplorationData=" + "[" * 2000)):
                 path = Path(directory) / str(i)
                 if payload is not None:
@@ -63,7 +64,7 @@ class RegionTests(unittest.TestCase):
                          "downloaded region and POI fixtures are required")
     def test_live_geometry_and_chest_coordinates(self):
         maps = regions.load_regions()
-        self.assertEqual({key: len(value.regions) for key, value in maps.items()}, {"xysg": 5, "fls": 4})
+        self.assertEqual({key: len(value.regions) for key, value in maps.items()}, {"xysg": 5, "fls": 4, "xll": 0})
         xysg = maps["xysg"]
         woodland = next(r for r in xysg.regions if r.name == "倚风林地")
         points = point_entries(decode(ROOT / "maps" / "poi" / FILES["xysg"]))
@@ -76,10 +77,12 @@ class RegionTests(unittest.TestCase):
         for region_map in maps.values():
             self.assertEqual(len(region_map.outer), 1)
             contour, = region_map.outer
+            self.assertGreater(cv2.contourArea(contour), 0)
             for item in region_map.regions:
                 self.assertGreater(cv2.pointPolygonTest(item.polygon, tuple(map(float, item.anchor)), False), 0)
-                for point in item.polygon:
-                    self.assertGreaterEqual(cv2.pointPolygonTest(contour, tuple(map(float, point)), True), -16)
+        # 地图外缘取自游戏红色边界：新芽山谷五个区域的标注点都在边界内（弗利斯城邦的终战之痕目前在边界外）
+        for item in xysg.regions:
+            self.assertGreater(cv2.pointPolygonTest(xysg.outer[0], tuple(map(float, item.anchor)), False), 0)
 
     def test_outer_contour_fills_internal_hole(self):
         outline = np.array([[100, 100], [100, 1000], [1000, 1000], [1000, 100],
@@ -148,9 +151,7 @@ class RegionTests(unittest.TestCase):
                     image, x, y = viewport_image(*args, region=region, region_layers=LAYERS)
                     baseline, bx, by = viewport_image(*args)
                     self.assertEqual((x, y, image.size), (bx, by, baseline.size))
-                    if region == "xll":
-                        self.assertEqual(image.tobytes(), baseline.tobytes())
-                    elif zoom == .08:
+                    if zoom == .08:  # 夏露露村也有游戏边界（地图外缘）
                         self.assertNotEqual(image.tobytes(), baseline.tobytes())
                     if region == "xysg" and zoom in (.08, .9):
                         labels, _, _ = viewport_image(*args, region=region, region_layers=(False, True, False))

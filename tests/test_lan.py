@@ -13,7 +13,6 @@ import numpy as np
 from PIL import Image
 
 from bsm.lan import REGION_FILE, SSE_PING_SECONDS, LanServer, is_local_ipv4
-from bsm.explore import SIDE
 from bsm.poi import Point
 from bsm.regions import forget_regions
 from bsm.store import REGION_LAYER_KEYS, UserStore
@@ -86,25 +85,18 @@ class LanTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
         caught.exception.close()
 
-    def test_explore_png_requires_auth_and_revalidates_by_version(self):
-        endpoint = "/api/explore"
-        self.assert_status(403, endpoint)
-        with self.request("/?k=" + self.server.token) as response:
-            self.assertIn("扫图记录".encode(), response.read())
-        cells = np.full((SIDE, SIDE), 255, dtype=np.uint8)
-        self.server.publish_explore("xysg", 1, cells, "#FFD978")
-        with self.request(endpoint) as response:
-            self.assertEqual(response.headers["Content-Type"], "image/png")
-            etag = response.headers["ETag"]
-            with Image.open(BytesIO(response.read())) as image:
-                self.assertEqual(image.size, (SIDE, SIDE))
-                self.assertEqual(image.getpixel((0, 0)), (255, 217, 120, 76))
-        self.assert_status(304, endpoint, headers={"If-None-Match": etag})
-        self.server.publish_explore("xysg", 2, None, "#FFD978")
-        with self.request(endpoint, headers={"If-None-Match": etag}) as response:
-            self.assertNotEqual(response.headers["ETag"], etag)
-            with Image.open(BytesIO(response.read())) as image:
-                self.assertEqual(image.getpixel((0, 0))[-1], 0)
+    def test_phone_serves_only_daily_coverage(self):
+        self.login()
+        self.assert_status(404, "/api/explore")
+        with self.request("/api/sweep?region=xysg") as response:
+            sweep = json.load(response)
+        self.assertTrue(sweep["enabled"])
+        self.assertIn("coverage_key", sweep)
+        self.assertNotIn("show_explored", sweep)
+        with self.request("/") as response:
+            html = response.read()
+        self.assertIn(b'id="sweepVisibility"', html)
+        self.assertIn(b"/api/explore", html)
 
     def test_token_cookie_state_and_nonlocal_client(self):
         self.assert_status(403, "/")
@@ -164,11 +156,11 @@ class LanTests(unittest.TestCase):
     def test_lan_state_follows_pc_layers_and_asset_revision(self):
         target = MapWindow.__new__(MapWindow)
         vars(target).update(lan_start=None, lan=self.server, lan_dirty=False, lan_published=0,
-                            lan_state=None, fix=None, explore_published={}, region="xysg",
+                            lan_state=None, fix=None, region="xysg",
                             heading=None, trail=[], maps={}, lan_status=Mock())
         target.drain_lan_actions = target.sync_lan_sweep = Mock()
         target.chip = Mock(text="等待定位")
-        target.store = Mock(data=dict(zip(REGION_LAYER_KEYS, (False, True, False)), show_explored=True))
+        target.store = Mock(data=dict(zip(REGION_LAYER_KEYS, (False, True, False))))
         target.poll_lan(1)
         self.assertEqual(self.server.state["region_layers"], (False, True, False))
         revision = self.server.state["region_revision"]

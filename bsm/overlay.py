@@ -1,4 +1,5 @@
 """Player-centered Windows overlay and physical-pixel placement."""
+import re
 import ctypes as c
 import math
 from ctypes import wintypes as w
@@ -10,10 +11,9 @@ from tkinter import font
 from PIL import Image, ImageDraw, ImageTk
 
 from . import capture
-from .explore import tint_image
 from .hotkey import hotkey_hint
 from .mapdata import REGIONS
-from .render import pin, player_marker, screen_point, viewport_image
+from .render import LEGACY_PIN_STYLE, SpawnViewport, pin, player_marker, screen_point, viewport_image
 from .theme import C
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
@@ -72,6 +72,18 @@ def intersects_roi(rect, roi, margin=12):
             and y < top+rh+margin and top-margin < y+height)
 
 
+STATUS_TEXT_LIMIT = 8
+
+
+STATUS_SEPARATORS = re.compile(r"\s*[·，,；;：:（(]\s*")
+
+
+def short_tracker_status(text):
+    # 只取第一段（「搜索中 · 宽范围」→「搜索中」），避免在词中间截断；仍过长才硬截。
+    head = STATUS_SEPARATORS.split(text.strip(), maxsplit=1)[0]
+    return (head or text)[:STATUS_TEXT_LIMIT]
+
+
 class OverlayWindow:
     def __init__(self, master, settings, changed):
         self.master, self.settings, self.changed = master, settings, changed
@@ -79,9 +91,12 @@ class OverlayWindow:
         self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
         self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
         self.coverage = lambda region: (None, None)
-        self.sweep = lambda region: (None, None, ())
+        self.spawn = lambda region: (None, None)
+        self.spawn_cache = SpawnViewport()
         self.catches = lambda region: ()
         self.region_layers = lambda: (False, False, False)
+        self.pin_style = lambda: LEGACY_PIN_STYLE
+        self.tracker_status = "等待地图"
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
         self.overlap = self.affinity_error = False
@@ -342,8 +357,9 @@ class OverlayWindow:
         return "", False
 
     def draw_chrome(self, width, height, stale, reminder):
-        region = self.last_fix[0] if self.last_fix else None
-        key = (width, height, region, stale, self.editing, self.overlap, C.name,
+        region = self.last_fix[0] if self.last_fix and not stale else None
+        label = self.tracker_status if stale else "已定位"
+        key = (width, height, region, label, self.editing, self.overlap, C.name,
                self.settings["hotkey"], reminder)
         if key == self.chrome_key:
             return
@@ -354,8 +370,7 @@ class OverlayWindow:
         canvas.itemconfigure(self.border, outline=C.ACCENT if self.editing else C.BORDER,
                              dash=(5, 4) if self.editing else ())
         status = REGIONS.get(region, "")
-        status = " · ".join(filter(None, (status, "定位丢失" if stale and region else
-                                          "等待定位" if stale else "已定位")))
+        status = " · ".join(filter(None, (status, label)))
         canvas.coords(self.status, 8, 6)
         canvas.itemconfigure(self.status, text=status, fill=C.TEXT)
         hint = ""
@@ -393,33 +408,32 @@ class OverlayWindow:
         data = maps.get(region)
         zoom = self.settings["zoom"]
         coverage_version, cells = self.coverage(region)
-        sweep_version, sweep_mask, uncovered = self.sweep(region)
+        spawn_version, spawn = self.spawn(region)
         borders, _, outer = self.region_layers()
         crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
-                    coverage_version, sweep_version, borders, outer)
+                    coverage_version, spawn_version, borders, outer)
         key = crop_key, heading, stale
         if key == self.draw_key or now < self.next_draw:
             return
         if crop_key != self.crop_key:
             self.base = Image.new("RGBA", (width, height), C.CANVAS)
             if data is not None:
-                crop = viewport_image(data, center, zoom, width, height, sweep_mask, C.name,
-                                      uncovered if zoom <= .2 else (), region=region,
-                                      region_layers=(borders, False, outer))
+                crop = viewport_image(data, center, zoom, width, height, cells, C.name, region=region,
+                                      region_layers=(borders, False, outer), spawn=spawn, spawn_cache=self.spawn_cache)
                 if crop:
                     image, x, y = crop
-                    tint_image(image, cells, center, zoom, width, height, (x, y), C.EXPLORED)
                     self.base.paste(image, (x, y))
                 draw_lines(self.base, self.lines(region), center, zoom, width, height)
                 painter = ImageDraw.Draw(self.base)
                 for entry in self.catches(region):
                     x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
                     painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
-                                    fill=C.SWEEP, outline=C.CANVAS)
+                                    fill=C.ACCENT, outline=C.CANVAS)
                 points, done = pins(region, center, zoom, width, height)
+                style = self.pin_style()
                 for p in points:
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)
-                    icon = pin(p.category, p.id in done)
+                    icon = pin(p.category, p.id in done, style)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
             self.crop_key = crop_key
         image = self.base.copy()

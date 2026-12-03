@@ -1,4 +1,4 @@
-"""Minimap coverage in 16-pixel canvas cells."""
+"""Explore grid and playable-area estimate."""
 import base64
 import logging
 import math
@@ -25,13 +25,13 @@ SAVE_DELAY = 30
 COVERAGE_ALPHA = .30
 
 
-# 玩家反馈游戏内扫描范围约 100 米；可在「图层」页调整。
-DEFAULT_SCAN_METERS, MIN_SCAN_METERS, MAX_SCAN_METERS, SCAN_METERS_STEP = 100, 30, 200, 10
+# 玩家反馈游戏内扫描范围约 100 米；可在「刷奇波」页调整。
+DEFAULT_SCAN_METERS, MIN_SCAN_METERS, MAX_SCAN_METERS, SCAN_METERS_STEP = 100, 5, 200, 5
 
 
-def clamp_scan_meters(value):
-    if type(value) not in (int, float) or not math.isfinite(value):
-        return DEFAULT_SCAN_METERS
+def clamp_scan_meters(value, default=DEFAULT_SCAN_METERS):
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        return default
     return int(min(MAX_SCAN_METERS, max(MIN_SCAN_METERS, round(value))))
 
 
@@ -59,12 +59,14 @@ def playable_mask(points, radius=None):
 
 
 class ExploreGrid:
-    def __init__(self, path):
+    def __init__(self, path=None):
         self.path = path
         self.cells = np.zeros((SIDE, SIDE), np.uint8)
         self.version = 0
         self.save_due = None
         self.unread = False  # 文件在但暂时读不了：保存前要先合并，不能直接覆盖
+        if path is None:
+            return
         try:
             self.cells = self._read()
         except FileNotFoundError:

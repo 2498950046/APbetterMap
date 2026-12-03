@@ -99,9 +99,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_sweep_samples_mount_and_records_one_result_at_last_fix(self):
         capture = Mock()
-        capture.character_keys.side_effect = [(frozenset(), False), (frozenset(), True),
-                                               (frozenset(), False), (frozenset(), False),
-                                               (frozenset(), False), None]
+        capture.character_keys.side_effect = [(frozenset(), False)] * 3 + [None]
         frame = np.zeros((720, 1280, 3), np.uint8)
         capture.grab_client.return_value = frame
         sampler = app.SweepSampler(capture, SimpleQueue())
@@ -119,8 +117,8 @@ class WorkerTests(unittest.TestCase):
             sampler.sample(3, snapshot, None, 2)
         mount.assert_called_once_with(frame, (1280, 720))
         self.assertEqual(analyze.call_count, 2)
-        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, False, 1)))
-        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, True, 1.1)))
+        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, 1)))
+        self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, 1.1)))
         name, (generation, anchor, _, action, result, screenshot) = sampler.events.get_nowait()
         self.assertEqual((name, generation, anchor, action, result), ("sweep_catch", 2, fix, "new", special))
         self.assertIs(screenshot, frame)

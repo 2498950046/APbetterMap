@@ -22,16 +22,16 @@ from PIL import Image, ImageColor
 from . import fsutil
 from .explore import COVERAGE_ALPHA, SIDE
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
-from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
+from .poi import CATEGORIES, FALLBACK, GAME_ICONS, LANDMARKS, enabled
 from .regions import REGION_FILE, load_regions, region_revision
-from .render import pin
+from .render import LEGACY_PIN_STYLE, pin
 
 LOCAL_NETWORKS = tuple(map(IPv4Network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
 )))
 TOKEN = re.compile(r"[A-Za-z0-9_-]{12}")
 TILE = re.compile(r"/tiles/([a-z]+)/([0-5])/([0-9]{1,2})_([0-9]{1,2})\.jpg")
-ICON = re.compile(r"/icons/([0-9]{1,3}|done)\.png")
+ICON = re.compile(r"/icons/([0-9]{1,3}(?:-done)?|done)\.png")
 ICON_NAMES = (*CATEGORIES, None)
 ICON_KEYS = {name: str(i) for i, name in enumerate(ICON_NAMES)}
 MAX_BODY = 4096
@@ -107,14 +107,15 @@ def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-@lru_cache(maxsize=128)
-def pin_png(key):
+@lru_cache(maxsize=256)
+def pin_png(key, style=LEGACY_PIN_STYLE):
     if key == "done":
-        image = pin(None, True)
-    elif int(key) < len(ICON_NAMES):
-        image = pin(ICON_NAMES[int(key)])
+        image = pin(None, True, style)
     else:
-        return None
+        index, _, done = key.partition("-")
+        if int(index) >= len(ICON_NAMES):
+            return None
+        image = pin(ICON_NAMES[int(index)], bool(done), style)
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
@@ -192,15 +193,18 @@ class LanServer:
         self.state = {}
         self.points = {}
         self.version = 0
-        self.sweep_data = {}
-        self.sweep_version = 0
         self.coverage = {}
         self.coverage_session = secrets.token_hex(6)
+        self.sweep_data = {}
+        self.spawn_images = {}
+        self.sweep_version = 0
+        self.spawn_session = secrets.token_hex(6)
         self._sweep_actions = SimpleQueue()
         self._sweep_pending = 0
         self.tile = lru_cache(maxsize=300)(encode_tile)
         self.tile_revision = secrets.token_hex(6)
         self.icon_revision = self.tile_revision
+        self.pin_style = LEGACY_PIN_STYLE
 
     def start(self, port=8765, host="0.0.0.0"):
         if self.http is not None:
@@ -268,16 +272,24 @@ class LanServer:
         self.tile_revision = secrets.token_hex(6)
 
     def publish_explore(self, region, version, cells, color):
-        image = Image.new("RGBA", (SIDE, SIDE), (*ImageColor.getrgb(color), 0))
-        if cells is not None:
-            mask = cv2.GaussianBlur(cells, (0, 0), 1.0)
-            image.putalpha(Image.fromarray(mask).point(lambda value: int(255 * COVERAGE_ALPHA)
-                                                       if value >= 110 else 0))
-        output = BytesIO()
-        image.save(output, format="PNG")
         etag = f'"{self.coverage_session}-{region}-{version}-{color[1:]}"'
         with self.lock:
+            previous = self.coverage.get(region)
+        if previous and previous[0] == etag:
+            return etag
+        if not cells.any():
+            with self.lock:
+                self.coverage.pop(region, None)
+            return None
+        image = Image.new("RGBA", (SIDE, SIDE), (*ImageColor.getrgb(color), 0))
+        mask = cv2.GaussianBlur(cells, (0, 0), 1.0)
+        image.putalpha(Image.fromarray(mask).point(lambda value: int(255 * COVERAGE_ALPHA)
+                                                   if value >= 110 else 0))
+        output = BytesIO()
+        image.save(output, format="PNG")
+        with self.lock:
             self.coverage[region] = etag, output.getvalue()
+        return etag
 
     def refresh_icons(self):
         pin_png.cache_clear()
@@ -292,7 +304,7 @@ class LanServer:
         for p in visible[:3000]:
             group, color, _ = CATEGORIES.get(p.category, FALLBACK)
             categories[p.category] = {"icon": ICON_KEYS.get(p.category, ICON_KEYS[None]),
-                                      "color": color, "group": group}
+                                      "color": color, "group": group, "game_icon": p.category in GAME_ICONS}
             records.append(dict(id=p.id, name=p.name, category=p.category, x=p.x, y=p.y,
                                 done=p.id in done))
             if p.category != "自定义标记":
@@ -318,13 +330,17 @@ class LanServer:
             self._pending -= 1
             return action
 
-    def publish_sweep(self, region, payload):
+    def publish_sweep(self, region, payload, spawn_images=None):
         with self.lock:
             self.sweep_data[region] = payload
+            if spawn_images is None:
+                self.spawn_images.pop(region, None)
+            else:
+                self.spawn_images[region] = payload["spawn_key"], spawn_images
             self.sweep_version += 1
 
     def enqueue_sweep_action(self, region, action, stopped):
-        if region not in REGIONS or action not in ("toggle", "visibility", "clear"):
+        if region not in REGIONS or action not in ("toggle", "visibility", "clear", "undo_clear", "spawn"):
             return 400
         with self.lock:
             if self._sweep_pending >= 128 or stopped.is_set():
@@ -464,6 +480,24 @@ class Handler(BaseHTTPRequestHandler):
                 version = self.lan.version
             self.reply(200, json_bytes(dict(version=version, points=points, categories=categories)),
                        "application/json")
+        elif path == "/api/spawn":
+            with self.lan.lock:
+                region = query.get("region", [self.lan.state.get("region")])[0]
+                layer = self.lan.spawn_images.get(region)
+                key = query.get("v", [""])[0]
+                theme = query.get("theme", ["dark"])[0]
+                coverage = None
+                if layer and key == layer[0] and theme in layer[1]:
+                    etag = f'"{self.lan.spawn_session}-{region}-{key}-{theme}"'
+                    coverage = etag, layer[1][theme]
+            if coverage is None:
+                self.reply(404)
+                return
+            etag, png = coverage
+            tags = self.headers.get("If-None-Match", "").split(",")
+            unchanged = any(tag.strip().removeprefix("W/") in ("*", etag) for tag in tags)
+            self.reply(304 if unchanged else 200, b"" if unchanged else png,
+                       "image/png", "private, no-cache", etag=etag)
         elif path == "/api/explore":
             with self.lan.lock:
                 region = query.get("region", [self.lan.state.get("region")])[0]
@@ -483,8 +517,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with self.lan.lock:
                 data = dict(self.lan.sweep_data.get(region, {
-                    "enabled": False, "visible": True,
-                    "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
+                    "enabled": True, "visible": True, "show_spawn_range": False, "spawn_key": None,
+                    "day": "", "coverage_key": None, "can_undo_clear": False, "area_fraction": None, "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
                 }))
                 version = self.lan.sweep_version
@@ -496,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
             region, level, tx, ty = match.groups()
             self.send_tile(region, int(level), int(tx), int(ty))
         elif match := ICON.fullmatch(path):
-            png = pin_png(match[1])
+            png = pin_png(match[1], self.lan.pin_style)
             if png:
                 self.reply(200, png, "image/png", "private, max-age=86400")
             else:

@@ -5,10 +5,10 @@ import math
 import cv2
 import numpy as np
 from .theme import PALETTES
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 from .mapdata import SIZE
-from .poi import CATEGORIES, FALLBACK, ICONS
+from .poi import CATEGORIES, FALLBACK, GAME_ICON_DIR, GAME_ICON_MAX_SIZE, GAME_ICONS, ICONS
 from .regions import forget_regions, regions_if_ready
 from .theme import C
 
@@ -111,38 +111,69 @@ def _draw_region_labels(image, geometry, zoom, left, top, sx, sy):
                 image.paste(label, (screen_x, screen_y), label)
 
 
-def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
-                        theme_name="dark", uncovered=()):
-    """把刷奇波覆盖掩膜（以及全图缩放下未覆盖的奇波/首领提示点）合成为底图 BGR。"""
+SPAWN_DIM_ALPHA = 0.45
+SPAWN_EDGE_ALPHA = 0.28
+SPAWN_EDGE_COLOR = {"dark": "#C1A7F8", "light": "#6A44A3"}
+
+
+def _warp_mask(mask, bounds, size, *, scale=None, origin=(0, 0)):
+    left, top, right, bottom = bounds
+    width, height = size
+    if scale is None:
+        scale = SIZE / mask.shape[0]
+    matrix = np.array([[(right-left)/(width*scale), 0.0, left/scale - origin[0]],
+                       [0.0, (bottom-top)/(height*scale), top/scale - origin[1]]], dtype=np.float32)
+    return cv2.warpAffine(mask, matrix, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+
+def _spawn_shade(mask, theme_name):
+    outside = mask <= 127
+    edge = outside & (cv2.dilate(mask, _EDGE_KERNEL) > 127)
+    return ((outside & ~edge, PALETTES[theme_name]["CANVAS"], SPAWN_DIM_ALPHA),
+            (edge, SPAWN_EDGE_COLOR[theme_name], SPAWN_EDGE_ALPHA))
+
+
+def _bgr(color):
+    return [int(color[i:i+2], 16) for i in (5, 3, 1)]
+
+
+class SpawnViewport:
+    def __init__(self):
+        self.mask = self.key = self.shade = None
+
+    def get(self, mask, bounds, size, theme_name):
+        key = bounds, size, theme_name
+        if self.mask is not mask or self.key != key:
+            self.shade = _spawn_shade(_warp_mask(mask, bounds, size), theme_name)
+            self.mask, self.key = mask, key
+        return self.shade
+
+
+def composite_spawn_bgr(image, mask, left, top, right, bottom, theme_name="dark", cache=None):
+    if not image.size or not mask.size or right <= left or bottom <= top:
+        return image
+    height, width = image.shape[:2]
+    bounds = left, top, right, bottom
+    size = width, height
+    shade = (cache or SpawnViewport()).get(mask, bounds, size, theme_name)
+    for pixels, color, alpha in shade:
+        image[pixels] = image[pixels] * (1-alpha) + np.array(_bgr(color)) * alpha
+    return image
+
+
+def spawn_overlay_png(mask, theme_name):
+    """Encode the phone's map-aligned dimming and outline with transparent spawn areas."""
+    overlay = np.zeros((*mask.shape, 4), dtype=np.uint8)
+    for pixels, color, alpha in _spawn_shade(mask, theme_name):
+        overlay[pixels] = (*_bgr(color), round(255 * alpha))
+    return cv2.imencode(".png", overlay)[1].tobytes()
+
+
+def draw_uncovered_bgr(scaled_bgr, bounds, theme_name, uncovered):
+    map_left, map_top, map_right, map_bottom = bounds
     out_h, out_w = scaled_bgr.shape[:2]
-    span_x = map_right - map_left
-    span_y = map_bottom - map_top
-    if out_w <= 0 or out_h <= 0 or span_x <= 0 or span_y <= 0:
-        return scaled_bgr
-
-    if sweep_mask is not None and sweep_mask.size:
-        mask_scale = SIZE / sweep_mask.shape[0]
-        sx = span_x / (out_w * mask_scale)
-        sy = span_y / (out_h * mask_scale)
-        matrix = np.array([[sx, 0.0, map_left / mask_scale],
-                           [0.0, sy, map_top / mask_scale]], dtype=np.float32)
-        warped = cv2.warpAffine(sweep_mask, matrix, (out_w, out_h),
-                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        binary = (warped > 127).astype(np.uint8)
-        if np.any(binary):
-            edge = cv2.morphologyEx(binary, cv2.MORPH_GRADIENT, _EDGE_KERNEL) > 0
-            interior = (binary > 0) & ~edge
-            color = PALETTES[theme_name]["SWEEP"].lstrip("#")
-            fill_bgr = edge_bgr = np.array([int(color[i:i+2], 16) for i in (4, 2, 0)])
-            fill_alpha, edge_alpha = 0.24, 0.72
-            if np.any(interior):
-                vals = scaled_bgr[interior].astype(np.float32)
-                scaled_bgr[interior] = (vals * (1.0 - fill_alpha) + fill_bgr * fill_alpha).astype(np.uint8)
-            if np.any(edge):
-                vals = scaled_bgr[edge].astype(np.float32)
-                scaled_bgr[edge] = (vals * (1.0 - edge_alpha) + edge_bgr * edge_alpha).astype(np.uint8)
-
+    span_x, span_y = map_right - map_left, map_bottom - map_top
     if uncovered:
         border = (255, 255, 255) if theme_name == "light" else (24, 29, 40)
         scale_x = out_w / span_x
@@ -159,8 +190,8 @@ def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, ma
     return scaled_bgr
 
 
-def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=(),
-                   *, region=None, region_layers=(False, False, False)):
+def viewport_image(data, center, zoom, width, height, explored=None, theme_name="dark", uncovered=(),
+                   *, region=None, region_layers=(False, False, False), spawn=None, spawn_cache=None):
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
@@ -182,24 +213,83 @@ def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_nam
         crop = display[y1:y2, x1:x2]
     size = max(1, round((x2-x1)*z)), max(1, round((y2-y1)*z))
     scaled = cv2.resize(crop, size, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_LINEAR)
-    if sweep_mask is not None or uncovered:
-        composite_sweep_bgr(scaled, sweep_mask, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
-                            theme_name, uncovered)
+    if spawn is not None:
+        composite_spawn_bgr(scaled, spawn, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
+                            theme_name, spawn_cache)
+    if uncovered:
+        draw_uncovered_bgr(scaled, (x1 * factor, y1 * factor, x2 * factor, y2 * factor),
+                           theme_name, uncovered)
     if geometry:
         sx, sy = size[0] / ((x2-x1)*factor), size[1] / ((y2-y1)*factor)
         _draw_region_lines(scaled, geometry, region_layers, x1*factor, y1*factor, sx, sy)
     image = Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB))
     if geometry and region_layers[1]:
         _draw_region_labels(image, geometry, zoom, x1*factor, y1*factor, sx, sy)
-    return image, round((x1-left)*z), round((y1-top)*z)
+    offset = round((x1-left)*z), round((y1-top)*z)
+    if explored is not None:
+        from .explore import tint_image
+        tint_image(image, explored, center, zoom, width, height, offset, PALETTES[theme_name]["EXPLORED"])
+    return image, *offset
 
 
 def screen_point(x, y, center, zoom, width, height):
     return width/2+(x-center[0])*zoom, height/2+(y-center[1])*zoom
 
 
-@lru_cache(maxsize=128)
-def pin(category, done=False):
+GAME_PIN_STYLE = "game"
+LEGACY_PIN_STYLE = "legacy"
+GAME_PIN_SIZE = 26
+# 传送点在游戏/素素地图里是「白色半透明圆底 + 水晶」，单独画水晶会像一团蓝火。
+GAME_BADGE_ICONS = frozenset({"mapnode_csd", "mapnode_cjcsd"})
+GAME_BADGE_FILL = (255, 255, 255, 165)
+GAME_BADGE_RING = (255, 255, 255, 235)
+
+
+def _game_pin(name, done):
+    try:
+        with Image.open(ICONS / GAME_ICON_DIR / f"{name}.png") as source:
+            if source.format != "PNG" or max(source.size) > GAME_ICON_MAX_SIZE:
+                return None
+            glyph = source.convert("RGBA")
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        return None
+    bounds = glyph.getbbox()
+    if bounds is None:
+        return None
+    glyph = glyph.crop(bounds)
+    badge = name in GAME_BADGE_ICONS
+    extent = GAME_PIN_SIZE - (9 if badge else 4)
+    scale = extent / max(glyph.size)
+    glyph = glyph.resize(tuple(max(1, round(side * scale)) for side in glyph.size),
+                         Image.Resampling.LANCZOS)
+    if done:
+        glyph = ImageEnhance.Color(glyph).enhance(.18)
+        glyph = ImageEnhance.Brightness(glyph).enhance(.68)
+    shape = Image.new("RGBA", (GAME_PIN_SIZE, GAME_PIN_SIZE))
+    shape.paste(glyph, ((GAME_PIN_SIZE - glyph.width) // 2, (GAME_PIN_SIZE - glyph.height) // 2))
+    halo = Image.new("RGBA", shape.size, "#171A24")
+    halo.putalpha(shape.getchannel("A").filter(ImageFilter.MaxFilter(3)))
+    halo.alpha_composite(shape)
+    if badge:
+        disc = Image.new("RGBA", shape.size)
+        fill = GAME_BADGE_FILL if not done else (190, 196, 204, 150)
+        ImageDraw.Draw(disc).ellipse((1, 1, GAME_PIN_SIZE - 2, GAME_PIN_SIZE - 2), fill=fill,
+                                     outline=GAME_BADGE_RING, width=2)
+        disc.alpha_composite(halo)
+        halo = disc
+    if done:
+        draw = ImageDraw.Draw(halo)
+        draw.ellipse((15, 15, 25, 25), fill="#184732", outline="#A7DFC0")
+        draw.line(((17, 20), (19, 22), (23, 18)), fill="#D1F7DD", width=2)
+    return halo
+
+
+@lru_cache(maxsize=256)
+def pin(category, done=False, style=LEGACY_PIN_STYLE):
+    if style == GAME_PIN_STYLE and (name := GAME_ICONS.get(category)):
+        image = _game_pin(name, done)
+        if image is not None:
+            return image
     icon, color, _ = CATEGORIES.get(category, FALLBACK)
     if done:
         icon, color = "check", "#525A67"

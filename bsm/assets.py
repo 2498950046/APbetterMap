@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 from PIL import Image
 
 from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
-from .poi import FILES, decode_text, point_entries, valid_point
+from .poi import FILES, GAME_ICON_DIR, GAME_ICON_MAX_SIZE, decode_text, point_entries, valid_point
 from .regions import FILENAME as REGION_FILENAME, decode_regions
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
@@ -38,6 +38,7 @@ def _tiles(root, region):
 
 
 def _pois(root):
+    # 游戏图标仅随素材包提供，不计入缺失清单或原站下载任务。
     for name, *_ in NATIVE.values():
         yield root / "native" / name, f"{POI_BASE}/native/{name}"
     for name in FILES.values():
@@ -66,6 +67,8 @@ def _valid(path, data):
             if path.suffix == ".webp":
                 size = next((size for name, size, _ in NATIVE.values() if path.name == name), 0)
                 correct = image.format == "WEBP" and image.size == (size, size)
+            elif path.parent.name == GAME_ICON_DIR and path.parent.parent.name == "icons":
+                correct = image.format == "PNG" and max(image.size) <= GAME_ICON_MAX_SIZE
             elif path.parent.name == "icons":
                 correct = image.format == "PNG" and max(image.size) == 81
             else:
@@ -245,7 +248,8 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
 _BUNDLE_MEMBER = re.compile(
     r"maps/(?:tiles/(?:xysg|fls)/-?\d{1,2}_-?\d{1,2}\.png(?:\.404)?"
     r"|poi/(?:tc-\d{6}|region-exploration-data)\.js"
-    r"|poi/icons/[a-z-]{2,32}\.(?:png|svg)|native/tex_minimap_\d{6}\.webp)")
+    r"|poi/icons/[a-z-]{2,32}\.(?:png|svg)|poi/icons/game/[a-z0-9_]{2,40}\.png"
+    r"|native/tex_minimap_\d{6}\.webp)")
 BUNDLE_LIMIT = 300_000_000  # 素材包大小上限（防止异常响应占满磁盘）
 
 
