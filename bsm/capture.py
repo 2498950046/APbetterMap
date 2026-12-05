@@ -462,16 +462,42 @@ class Capture:
                 self.check_cache = False
                 return
         sw, sh = search_size(width, height)
-        if min(sw, sh) < 20 or self.occluded(left, top, sw, sh):
-            return
-        frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
-        self.dark_client = CaptureHealth.dark(frame)
+        clipped_search = self.occluded(left, top, sw, sh)
+        search_areas = [(sw, sh)]
+        if clipped_search:
+            # Keep the original client-space origin and exclude the overlay
+            # from calibration pixels. It often sits just beside the HUD.
+            ox, oy, _, _ = self.overlay_rect
+            clear_width = max(0, ox - left)
+            clear_height = max(0, oy - top)
+            _, _, expected_right, expected_bottom = roi_bounds(
+                *(self.circle or prior_circle(width, height)))
+            search_areas = sorted(
+                [(clear_width, sh), (sw, clear_height)],
+                key=lambda area: (area[0] >= expected_right and area[1] >= expected_bottom,
+                                  area[0] * area[1]),
+                reverse=True,
+            )
         cached = self.circle if self.check_cache and not recover else None
-        detection, source = calibrate_minimap(frame, (width, height), cached,
-                                              prefer_hough=recover and mode == 0)
-        self.check_cache = False
-        if detection is not None:
+        for sw, sh in search_areas:
+            if min(sw, sh) < 20:
+                continue
+            frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+            if not clipped_search:
+                self.dark_client = CaptureHealth.dark(frame)
+            detection, source = calibrate_minimap(frame, (width, height), cached,
+                                                  prefer_hough=recover and mode == 0)
+            if detection is None:
+                continue
+            if clipped_search:
+                _, _, right, bottom = roi_bounds(*detection[:3])
+                if right > sw or bottom > sh:
+                    continue
+            self.check_cache = False
             self._use_circle(size, detection[:3], source)
+            return
+        if not clipped_search and min(sw, sh) >= 20:
+            self.check_cache = False
 
 
     def character_keys(self):
