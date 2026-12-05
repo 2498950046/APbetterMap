@@ -574,7 +574,7 @@ class MapWindow:
             label.pack(side="left")
             Pill(row, lambda k=key: self.change_sweep_radius(k, SCAN_METERS_STEP), "+", compact=True).pack(side="left")
         # 移动方式：自动识别失灵（如飞行坐骑界面不同）时可手动指定；不保存，重启后回到自动。
-        self.move_mode, self.detected_mounted = "auto", False
+        self.move_mode, self.detected_mounted, self.mount_pending = "auto", False, False
         move = ttk.Frame(tab)
         move.pack(fill="x", pady=(4, 0))
         self.move_picker = Segmented(move, MOVE_MODES, self.set_move_mode, "auto", height=round(px(26)))
@@ -833,9 +833,17 @@ class MapWindow:
         return {"foot": False, "mount": True}.get(self.move_mode, self.detected_mounted)
 
     def refresh_move_info(self):
+        if self.move_mode == "auto" and getattr(self, "mount_pending", False):
+            self.move_info.configure(text="当前：识别中…（切回游戏后自动识别）")
+            return
         state = "骑乘" if self.effective_mounted() else "步行"
         source = "自动识别" if self.move_mode == "auto" else "手动"
         self.move_info.configure(text=f"当前：{state}（{source}）")
+
+    def update_detected_mount(self, mounted):
+        self.mount_pending = False
+        self.detected_mounted = mounted
+        self.refresh_move_info()
 
     def set_move_mode(self, mode):
         self.move_mode = mode
@@ -843,12 +851,13 @@ class MapWindow:
         self.refresh_move_info()
 
     def redetect_mount(self):
-        self.detected_mounted = False
+        # 不先假设成步行：等游戏回到前台、看清右下角按键后再更新（期间扫图沿用上一次的结果）。
+        self.mount_pending = True
         reset = getattr(self.worker, "mount_reset", None)
         if reset is not None:
             reset.set()
         self.set_move_mode("auto")
-        self.status.set("正在重新识别步行 / 骑乘…")
+        self.status.set("正在重新识别步行 / 骑乘，切回游戏画面即可")
 
     def change_sweep_radius(self, key, delta):
         current = getattr(self.sweep, key)
@@ -3724,14 +3733,15 @@ class MapWindow:
                     generation, fix, mounted, sampled = payload
                     if generation != self.generation:
                         continue
-                    if mounted != self.detected_mounted:
-                        self.detected_mounted = mounted
-                        self.refresh_move_info()
                     mounted = self.effective_mounted()
                     day = self.sweep.day
                     if self.sweep.record(
                             fix.region, fix.x, fix.y, mono=sampled, mounted=mounted):
                         self.sweep_changed(save=day != self.sweep.day)
+                elif event == "mount_state":
+                    generation, mounted = payload
+                    if generation == self.generation:
+                        self.update_detected_mount(mounted)
                 elif event == "sweep_catch":
                     self.record_catch(*payload)
                 elif event == "auto_done":

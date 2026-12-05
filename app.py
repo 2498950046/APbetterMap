@@ -13,6 +13,7 @@ from threading import Event, Lock, Thread, current_thread
 from time import perf_counter, sleep
 
 import cv2
+import numpy as np
 
 from bsm.assets import download_all, download_bundle, missing_assets
 from bsm import capture as capture_api
@@ -26,7 +27,8 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
-from bsm.mount import MountMonitor, detect_mobile_mount_state, detect_mount_state
+from bsm.mount import (MountMonitor, detect_mobile_mount_state, detect_mount_state, mount_crop,
+                       mount_from_text, mount_text_bands, mount_text_region)
 from bsm.poi import FILES, POIIndex
 from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -618,7 +620,7 @@ class LiveWorker:
             if not recording or not located or capture.client_key != previous_key:
                 sweep.break_coverage()
             if not foreground or capture.client_key != previous_key:
-                sweep.reset()
+                sweep.reset(keep_mount=capture.client_key == previous_key)
                 sweep.auto_context = None
             sweep.publish_ocr(recording or (foreground and auto_options[0]))
             if "刷奇波识别" not in self.sampling_paused:
@@ -681,6 +683,7 @@ class SweepSampler:
         self.auto_context = None
         self.coverage_generation = None
         self.ocr_notice = object()
+        self.mount_reported = None
         self.reset()
 
     def break_coverage(self):
@@ -753,50 +756,83 @@ class SweepSampler:
                 if hint:
                     self.events.put(("auto_done", (generation, self.auto_fix[1], hint, now)))
 
-    def reset(self):
+    def reset(self, keep_mount=False):
+        """keep_mount：只是游戏暂时失去焦点（比如点了地图软件切页签）时保留骑乘状态，不回到步行。"""
         self.active = False
         self.anchor = None
         self.next_mount = self.next_catch = 0
-        self.mount.reset()
+        if not keep_mount:
+            self.mount.reset()
+            self.mount_reported = None
         self.catch.reset()
 
-    def sample(self, now, snapshot, fix, generation, recording=True):
-        if not recording or getattr(self.capture, "is_foreground", None) is False:
-            self.break_coverage()
-            if self.active:
-                self.reset()
+    def sample_mount(self, now, client, generation):
+        """游戏在前台且已定位时识别步行 / 骑乘；不需要开着「扫图」。结果变化时单独发给界面。"""
+        if now < self.next_mount:
             return
+        self.next_mount = now + MOUNT_SAMPLE_INTERVAL
+        viewport = getattr(self.capture, "viewport", None)
+        if getattr(self.capture, "cloud", False) is True and isinstance(viewport, tuple):
+            # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
+            view = self.capture.grab_client(region=tuple(viewport))
+            state = detect_mobile_mount_state(view)
+            if state is None and view is not None:
+                state = detect_mount_state(view)
+        else:
+            state = self.read_pc_mount(client[2:])
+        if state is None:
+            return
+        mounted = self.mount.update(state).mounted
+        if mounted != self.mount_reported:
+            self.mount_reported = mounted
+            self.events.put(("mount_state", (generation, mounted)))
+
+    def read_pc_mount(self, size):
+        """电脑版：先认右侧文字（退出骑乘 / Space = 骑乘，开启骑乘轮盘 = 步行），认不出再看技能栏形状。"""
+        x, y, _, _ = region = mount_text_region(*size)
+        view = self.capture.grab_client(region=region)
+        if not isinstance(view, np.ndarray) or view.ndim != 3:
+            return None
+        if not self.ocr.unavailable:
+            # 文字读不出（地图、菜单、过场、遮挡）就保持上一状态；形状判断误报较多，只在 OCR 不可用时用。
+            for band in mount_text_bands(view, size[1]):
+                state = mount_from_text(self.ocr.recognize(band))
+                if state is not None:
+                    return state
+            if not self.ocr.unavailable:
+                return None
+        mx, my = mount_crop(*size)
+        return detect_mount_state(view[max(0, my - y):, max(0, mx - x):], size)
+
+    def sample(self, now, snapshot, fix, generation, recording=True):
         if self.reset_request is not None and self.reset_request.is_set():
             self.reset_request.clear()
             self.mount.reset()
+            self.mount_reported = None
             self.next_mount = 0
+        if getattr(self.capture, "is_foreground", None) is False:
+            self.break_coverage()
+            if self.active:
+                self.reset(keep_mount=True)
+            return
         hwnd, client, _ = snapshot
         context = hwnd, client[2:] if client else None, generation
         if context != self.context:
             self.context = context
             self.reset()
+        if fix is not None and client:
+            self.sample_mount(now, client, generation)
+        if not recording:
+            self.break_coverage()
+            if self.active:
+                self.reset(keep_mount=True)
+            return
         if not client or (fix is None and self.capture.character_keys() is None):
             if self.active:
-                self.reset()
+                self.reset(keep_mount=True)
             return
         self.active = True
         if fix is not None:
-            if recording and now >= self.next_mount:
-                self.next_mount = now + MOUNT_SAMPLE_INTERVAL
-                viewport = getattr(self.capture, "viewport", None)
-                if getattr(self.capture, "cloud", False) is True and isinstance(viewport, tuple):
-                    # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
-                    view = self.capture.grab_client(region=tuple(viewport))
-                    state = detect_mobile_mount_state(view)
-                    if state is None and view is not None:
-                        state = detect_mount_state(view)
-                    if state is not None:
-                        self.mount.update(state)
-                else:
-                    hud = self.capture.grab_client(mount_only=True)
-                    state = detect_mount_state(hud, client[2:]) if hud is not None else None
-                    if state is not None:
-                        self.mount.update(state)
             self.catch.observe_absent()
             self.anchor = now, fix
             if recording:
