@@ -385,6 +385,10 @@ class LiveWorker:
         next_wide = 0
         scope = None
         last_frame = None
+        last_frame_at = None
+        diagnostic_transitions = deque(maxlen=32)
+        diagnostic_sample = None
+        kibo_sample = None
         diagnostic_key = object()
         client_metadata = {}
         missing_selection = None
@@ -494,6 +498,7 @@ class LiveWorker:
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
                 kibo_monitor.reset()
                 next_kibo_sample = 0
+                kibo_sample = None
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
@@ -505,22 +510,27 @@ class LiveWorker:
                 kibo_scaled.clear()
                 kibo_monitor.reset()
                 next_kibo_sample = 0
-            if (kibo_enabled and not self.special_kibo_failed
+                kibo_sample = None
+            was_visible = tracker.visible
+            was_matchable = tracker.matchable
+            fix, state, _ = tracker.step(frame, start)
+            if not tracker.visible:
+                kibo_monitor.interrupt()
+            if (kibo_enabled and not self.special_kibo_failed and tracker.visible
                     and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
                 next_kibo_sample = start + special_kibo.DETECT_INTERVAL
                 try:
                     if kibo_template is None:
                         kibo_template = special_kibo.load_template()
                     hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
-                    if kibo_monitor.update(hit, start):
+                    alerted = kibo_monitor.update(hit, start)
+                    kibo_sample = start, bool(hit), round(float(score), 3), alerted
+                    if alerted:
                         logging.info("特殊奇波提醒 分数 %.2f", score)
                         self.events.put(("special_kibo", start))
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
-            fix, state, _ = tracker.step(frame, start)
             if (tracker.visible != was_visible or tracker.matchable != was_matchable
                     or (pending and fix and not tracker.provisional)):
                 epoch += 1
@@ -575,6 +585,7 @@ class LiveWorker:
                 pending = future, epoch, start, scope
             if frame is not None and capture.is_foreground:
                 last_frame = frame
+                last_frame_at = start
             if capture.client_key != diagnostic_key:
                 diagnostic_key = capture.client_key
                 client = diagnostic_key[1:3] if diagnostic_key else None
@@ -583,16 +594,14 @@ class LiveWorker:
                                    "prior": prior_circle(*client) if client else None}
             prior = client_metadata["prior"]
             window_metadata = getattr(game_window, "diagnostics", None)
-            self.diagnostic_snapshot = (
-                last_frame, capture.is_foreground, tracker.visible,
-                {**client_metadata, **(window_metadata if isinstance(window_metadata, dict) else {}),
+            metadata = {**client_metadata, **(window_metadata if isinstance(window_metadata, dict) else {}),
                  "game_not_found": capture_state == "未找到游戏",
                  "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
                  "circle": capture.circle, "circle_source": capture.circle_source,
                  "capture_hint": capture_hint,
                  "prior_distance": prior_distance(capture.circle, prior) if capture.circle and prior else None,
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
-                 "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
+                 "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)}
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
             elapsed = (perf_counter()-start)*1000
@@ -618,6 +627,43 @@ class LiveWorker:
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation,
                                  auto_options if foreground else (False, auto_options[1]))
+            image, visible = last_frame, tracker.visible
+            health = (display_state, bool(foreground), bool(visible), bool(tracker.matchable),
+                      capture.circle_source, capture_hint)
+            if health != diagnostic_sample:
+                diagnostic_sample = health
+                diagnostic_transitions.append((start, health))
+            metadata.update(
+                capture_state=capture_state, tracker_state=display_state,
+                capture_flags={"foreground": bool(foreground),
+                               "fullscreen": getattr(capture, "fullscreen", False) is True,
+                               "cloud": getattr(capture, "cloud", False) is True,
+                               "dark": getattr(capture, "dark_client", False) is True,
+                               "overlay_present": auto_options[1] is not None,
+                               "overlay_over_minimap": bool(auto_options[1] and
+                                   intersects_roi(auto_options[1], snapshot[2], margin=0))},
+                frame_shape=list(image.shape) if getattr(image, "ndim", 0) == 3 else None,
+                frame_age_ms=round((start - last_frame_at) * 1000) if image is not None else None,
+                tracking={"matchable": bool(tracker.matchable), "located": located,
+                          "search_pending": pending is not None, "fps": round(fps, 1),
+                          "tick_ms": round(elapsed, 1), "target_hz": round(1 / self.period, 1)},
+                recognition={"sweep_enabled": self.sweep_active.is_set(),
+                             "auto_mark_enabled": bool(auto_options[0]),
+                             "mount_detected": getattr(sweep.mount.state, "mounted", None) is True,
+                             "ocr_unavailable": getattr(sweep.ocr, "unavailable", None) is True,
+                             "special_kibo_enabled": bool(kibo_enabled),
+                             "special_kibo_failed": self.special_kibo_failed,
+                             "last_special_kibo_sample": None if kibo_sample is None else
+                             {"age_ms": round((start - kibo_sample[0]) * 1000),
+                              "hit": kibo_sample[1], "score": kibo_sample[2], "alerted": kibo_sample[3]},
+                             "paused_features": sorted(self.sampling_paused)},
+                recent_transitions=[
+                    {"ago_ms": round((start - observed) * 1000),
+                     **dict(zip(("state", "foreground", "visible", "matchable",
+                                 "circle_source", "hint"), values))}
+                    for observed, values in diagnostic_transitions],
+            )
+            self.diagnostic_snapshot = image, foreground, visible, metadata
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
@@ -678,19 +724,19 @@ class SweepSampler:
                     else self.capture.grab_client(region=exp))
             if crop is None:
                 self.auto.pending_puzzle = None
-                return
-            visible = has_exp_badge(crop) and read_exp(crop, self.ocr.recognize) is not None
-            started = self.auto.observe(now, visible, self.auto_fix[0] if fresh else None)
-            puzzle = self.auto.finish_puzzle(now)
-            if puzzle is not None:
-                self.events.put(("auto_done", (generation, puzzle[1], "puzzle_loot", now)))
-            event = self.auto.finish(now, next_episode=started)
-            if event and self.auto_start_fix is not None:
-                self.events.put(("auto_done", (generation, self.auto_start_fix, event[2], now)))
-                self.auto_start_fix = None
-            if started:
-                self.auto.start(now)
-                self.auto_start_fix = self.auto_fix[1]
+            else:
+                visible = has_exp_badge(crop) and read_exp(crop, self.ocr.recognize) is not None
+                started = self.auto.observe(now, visible, self.auto_fix[0] if fresh else None)
+                puzzle = self.auto.finish_puzzle(now)
+                if puzzle is not None:
+                    self.events.put(("auto_done", (generation, puzzle[1], "puzzle_loot", now)))
+                event = self.auto.finish(now, next_episode=started)
+                if event and self.auto_start_fix is not None:
+                    self.events.put(("auto_done", (generation, self.auto_start_fix, event[2], now)))
+                    self.auto_start_fix = None
+                if started:
+                    self.auto.start(now)
+                    self.auto_start_fix = self.auto_fix[1]
         if fresh and now >= self.next_pickup:
             self.next_pickup = now + TOAST_INTERVAL
             left = pickup_region(*size)
@@ -742,6 +788,8 @@ class SweepSampler:
                     # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
                     view = self.capture.grab_client(region=tuple(viewport))
                     state = detect_mobile_mount_state(view)
+                    if state is None and view is not None:
+                        state = detect_mount_state(view)
                     if state is not None:
                         self.mount.update(state)
                 else:
@@ -749,7 +797,7 @@ class SweepSampler:
                     state = detect_mount_state(hud, client[2:]) if hud is not None else None
                     if state is not None:
                         self.mount.update(state)
-            self.catch.reset()
+            self.catch.observe_absent()
             self.anchor = now, fix
             if recording:
                 self.coverage_generation = generation

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm.calibrate import crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
+from bsm.calibrate import calibrate_minimap, crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -50,6 +50,15 @@ def measure_cases():
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_ultrawide_shifted_ring_is_detected_without_hough(self):
+        frame = np.full((720, 1440, 3), 24, np.uint8)
+        cv2.circle(frame, (233, 165), 123, (220, 220, 220), 2, cv2.LINE_AA)
+        with patch("bsm.calibrate._detect_hough") as hough:
+            result, source = calibrate_minimap(frame, (3440, 1440))
+        hough.assert_not_called()
+        self.assertEqual(source, "band")
+        np.testing.assert_allclose(result[:3], (233, 165, 123), atol=2)
+
     def test_overlay_calibration_retries_second_uncovered_area(self):
         source = object.__new__(Capture)
         source.cloud = source.check_cache = False

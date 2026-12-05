@@ -46,7 +46,35 @@ def _keycap_span(frame_bgr, dx_h, width, height, half=KEYCAP_HALF):
 
 
 def mount_crop(width, height):
-    return max(0, width - round(.36 * height)), round(.88 * height)
+    return max(0, width - round(.36 * height)), round(.68 * height)
+
+
+def detect_flight_keycaps(frame_bgr, height):
+    """识别右侧飞行 HUD 的 Space、Ctrl 和四枚单字母键帽。"""
+    band = frame_bgr[-round(.30 * height):, -round(.23 * height):]
+    low = band.min(axis=2)
+    high = band.max(axis=2)
+    mask = ((low >= 205) & (high - low <= 35)).astype(np.uint8)
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    caps = sorted((y, x + w, w, h) for x, y, w, h, area in boxes[1:]
+                  if .012 <= h / height <= .034 and .013 <= w / height <= .087
+                  and area >= .48 * w * h)
+    for i in range(len(caps) - 5):
+        rows = caps[i:i + 6]
+        y, right, space, key_height = rows[0]
+        ctrl = rows[1][2]
+        if not (1.2 * ctrl <= space <= 1.8 * ctrl and 1.7 * key_height <= ctrl <= 2.8 * key_height):
+            continue
+        step = rows[1][0] - y
+        if (.022 <= step / height <= .052
+                and all(abs(row[1] - right) <= .006 * height
+                        and abs(row[3] - key_height) <= .006 * height
+                        for row in rows[1:])
+                and all(abs(row[0] - y - j * step) <= .009 * height
+                        for j, row in enumerate(rows[2:], 2))
+                and all(.72 <= row[2] / key_height <= 1.34 for row in rows[2:])):
+            return True
+    return False
 
 
 def detect_mount_state(frame_bgr, client_size=None):
@@ -57,6 +85,8 @@ def detect_mount_state(frame_bgr, client_size=None):
     width, height = client_size or frame_bgr.shape[1::-1]
     if height < 200 or width < 320:
         return None
+    if detect_flight_keycaps(frame_bgr, height):
+        return MountState(True)
     if _keycap_span(frame_bgr, KEYCAP_GAP[0], width, height, KEYCAP_GAP[1]) > 0:
         return None
     space = _keycap_span(frame_bgr, MOUNT_SPACE[0], width, height)

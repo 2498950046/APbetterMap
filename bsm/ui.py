@@ -39,6 +39,7 @@ from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACIT
                     read_route_file, shown_route_presets, toggle_route_preset, write_route_file)
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
+from .version import VERSION
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
                       px, rounded_coords)
@@ -327,6 +328,9 @@ class MapWindow:
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
         self.diagnostic_buttons = tk.Frame(status_bar, bg=C.STATUS)
         Pill(status_bar, self.save_diagnostic, "保存诊断", compact=True, background=C.STATUS).pack(side="right")
+        self.announcement_button = Pill(status_bar, self.open_announcement, "公告",
+                                        compact=True, background=C.STATUS)
+        self.announcement_button.pack(side="right")
         self.undo_marker_button = Pill(status_bar, self.undo_marker_delete, "撤销",
                                        compact=True, background=C.STATUS)
         Pill(self.diagnostic_buttons, self.reset_minimap_calibration, "重置小地图校准",
@@ -365,6 +369,7 @@ class MapWindow:
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
         self.notice_banner = None
+        self.announcement_card = None
         self.show_store_notice()
         self.build_assets_card()
         self.build_lan_card()
@@ -390,6 +395,7 @@ class MapWindow:
                             activeforeground=C.TEXT, relief="flat", borderwidth=1)
         self.menu.add_command(label="在此添加标记", command=self.add_here)
         c.bind("<Configure>", self.resize_canvas)
+        self.show_startup_announcement()
         c.bind("<MouseWheel>", self.wheel)
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<ButtonRelease-1>", self.release)
@@ -1875,6 +1881,78 @@ class MapWindow:
         self.status.set(f"已恢复标记「{entry['name']}」")
         return "break"
 
+    def show_startup_announcement(self):
+        if self.store.data.get("dismissed_announcement_version") == VERSION:
+            return
+        self.open_announcement()
+
+    def open_announcement(self):
+        if self.announcement_card is not None:
+            self.announcement_card.lift()
+            return
+        card = self.announcement_card = ttk.Frame(self.canvas, padding=(px(14), px(10)), relief="solid")
+        ttk.Label(card, text=f"新版公告 · v{VERSION}",
+                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        actions = ttk.Frame(card)
+        actions.pack(side="bottom", fill="x")
+        content = ttk.Frame(card)
+        content.pack(fill="both", expand=True, pady=(px(8), px(10)))
+        scroll = ttk.Scrollbar(content, orient="vertical")
+        message = tk.Text(content, height=9, width=1, wrap="word", borderwidth=0,
+                          bg=C.CARD_ELEVATED, fg=C.TEXT, font=widgets.FONT,
+                          padx=px(6), pady=px(4), yscrollcommand=scroll.set)
+        scroll.configure(command=message.yview)
+        scroll.pack(side="right", fill="y")
+        message.pack(side="left", fill="both", expand=True)
+
+        def scroll_announcement(event):
+            if event.delta:
+                lines = max(1, abs(event.delta) // 120) * 3
+                message.yview_scroll(-lines if event.delta > 0 else lines, "units")
+            return "break"
+
+        for widget in (card, content, message, scroll, actions):
+            widget.bind("<MouseWheel>", scroll_announcement)
+        message.insert("1.0", (
+            "更新内容\n"
+            "• 改善小地图短暂消失后的定位恢复，补充带鱼屏校准和悬浮窗旁的校准回退。\n"
+            "• 新增 PC 飞行骑乘按键栏识别。云玩兼容移动端技能按钮和 PC 按键栏。\n"
+            "• 减少特殊奇波提醒的漏报和转场误报。修复部分拾取提示被跳过，以及抓捕结算补记被单帧定位打断的问题。\n\n"
+            "可能仍存在的问题\n"
+            "• 部分网页云玩或独占全屏可能仍无法定位。\n"
+            "• 抓捕结算文字、宝箱自动标记和特殊奇波提醒在特效或遮挡下仍可能漏检。\n\n"
+            "待实机验证\n"
+            "• 带鱼屏与悬浮窗相邻时的校准，以及传送、抓捕结算和退出小游戏后的恢复时间。\n"
+            "• 不同云玩渠道的飞行、地面骑乘切换，以及实机加载画面和结算提示。\n\n"
+            "反馈 QQ 群 697437136\n"
+            "请注明软件版本、游戏渠道、窗口模式和复现步骤。可随时点击底部「保存诊断」并附上文件，"
+            "发送前请检查个人信息。"
+        ))
+        message.configure(state="disabled")
+        hidden_version = self.store.data.get("dismissed_announcement_version")
+        hide = tk.BooleanVar(master=card, value=hidden_version == VERSION)
+        ttk.Checkbutton(actions, text="本版本以后不再显示", variable=hide).pack(side="left")
+
+        def close():
+            if hide.get():
+                self.store.data["dismissed_announcement_version"] = VERSION
+                self.schedule_save()
+            elif hidden_version == VERSION:
+                self.store.data["dismissed_announcement_version"] = ""
+                self.schedule_save()
+            self.announcement_card = None
+            card.destroy()
+
+        Pill(actions, close, "知道了", compact=True).pack(side="right")
+        self.place_announcement()
+
+    def place_announcement(self):
+        card = self.announcement_card
+        available = self.canvas.winfo_height()
+        requested = card.winfo_reqheight()
+        height = min(requested, max(1, available - px(12))) if min(available, requested) > 1 else ""
+        card.place(relx=.5, rely=.5, relwidth=.94, height=height, anchor="center")
+
     def show_store_notice(self):
         if self.store.notice and self.notice_banner is None:
             banner = self.notice_banner = tk.Frame(self.canvas, bg=C.CARD_ELEVATED,
@@ -2311,6 +2389,8 @@ class MapWindow:
             wraplength=max(1, event.width - 30)))
 
     def resize_canvas(self, _):
+        if getattr(self, "announcement_card", None) is not None:
+            self.place_announcement()
         if getattr(self, "quick_card_open", None):
             self.place_quick_card(self.quick_cards[self.quick_card_open])
         if self.route_share_card is not None:
@@ -3444,12 +3524,12 @@ class MapWindow:
         self.status.set(self.status.get())
 
     def save_diagnostic(self):
-        snapshot = self.worker.diagnostic_snapshot
-        if snapshot is None:
-            self.tracking_notice("暂无定位诊断")
-            return
         if getattr(self, "diagnostic_running", False):
             return
+        snapshot = self.worker.diagnostic_snapshot
+        if snapshot is None:
+            # Startup and asset-loading failures can occur before the first capture.
+            snapshot = (None, False, False, {"tracker_state": "尚未生成抓屏快照"})
         frame, foreground, visible, metadata = snapshot
         frame = frame.copy() if frame is not None else None
         if frame is not None:

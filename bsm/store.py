@@ -72,6 +72,7 @@ def defaults():
             "collapsed": False, "hide_done": False, "theme": "dark", "game_icons": True,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "main_opacity": MAIN_OPACITY_MAX, "game_window": None,
+            "dismissed_announcement_version": "",
             "sweep": sweep_defaults(), "explore_day": "", "explored": {},
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
@@ -483,6 +484,9 @@ def sanitize(raw):
     if not isinstance(raw, dict):
         return data
     raw = _safe_text(raw)
+    announcement_version = raw.get("dismissed_announcement_version")
+    if isinstance(announcement_version, str) and len(announcement_version) <= 64:
+        data["dismissed_announcement_version"] = announcement_version
     window = raw.get("game_window")
     if isinstance(window, dict):
         stem, kind, title = (window.get(key) for key in ("exe_stem", "class", "title"))
