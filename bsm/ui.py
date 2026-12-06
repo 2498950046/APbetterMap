@@ -660,9 +660,11 @@ class MapWindow:
         row.pack(fill="x")
         self.flight_arm = Pill(row, self.arm_route_flight, "准备路线", compact=True)
         self.flight_arm.pack(side="left", padx=(0, px(4)))
-        self.flight_abort = Pill(row, self.route_flight.abort, "中止  =", compact=True)
+        self.flight_next = Pill(row, self.route_flight.next_line, "下一条  =", compact=True)
+        self.flight_next.pack(side="left", padx=(0, px(4)))
+        self.flight_abort = Pill(row, self.route_flight.abort, "中止", compact=True)
         self.flight_abort.pack(side="left")
-        ttk.Label(tab, text="- 开始／暂停／继续", style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(tab, text="- 开始／暂停／继续 · = 下一条", style="Muted.TLabel").pack(anchor="w")
         self.flight_status = ttk.Label(tab, style="Muted.TLabel", wraplength=px(250))
         self.flight_status.pack(anchor="w", pady=(0, 8))
         self.refresh_flight_choices()
@@ -724,6 +726,7 @@ class MapWindow:
             self.route_flight.release_hotkeys()
         self.flight_choice.configure(state="disabled" if active else "readonly")
         self.flight_arm.set_enabled(bool(self.flight_choices) and not active)
+        self.flight_next.set_enabled(active and count > 1)
         self.flight_abort.set_enabled(active)
         if active and phase != "ready":
             message = f"第 {line_number}/{count} 条 · {message}"
@@ -731,10 +734,11 @@ class MapWindow:
             message = f"{message} · 已完成 {completed}/{count} 条"
         self.flight_status.configure(text=message)
         titles = {"ready": "等待开始", "running": "飞行中", "reacquiring": "重新定位中",
-                  "paused": "已暂停", "transfer": "等待传送", "complete": "已结束", "aborted": "已中止"}
+                  "paused": "已暂停", "line_complete": "本条已完成", "transfer": "等待传送",
+                  "complete": "已结束", "aborted": "已中止"}
         title = titles.get(phase)
-        if active:
-            message += "\n- 暂停 · = 中止" if phase in {"running", "reacquiring"} else "\n= 中止"
+        if phase in {"running", "reacquiring"}:
+            message += "\n- 暂停 · = 下一条" if count > 1 else "\n- 暂停"
         self.overlay.show_flight_notice(f"自动寻路 · {title}" if title else None, message,
                                         None if active else perf_counter() + 10)
         self.request_draw()

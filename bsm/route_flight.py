@@ -13,6 +13,7 @@ from .hotkey import GlobalHotkey
 
 
 START_RADIUS = 100.0
+FINISH_RADIUS = 100.0
 JOIN_DISTANCE = 15.0
 MAX_DEVIATION = 45.0
 MAX_SAMPLE_AGE = .55
@@ -31,7 +32,7 @@ MIN_ROUTE_PROGRESS = 4.0
 MAX_TURN_WITHOUT_PROGRESS = 270
 KEY_UP_SETTLE = .06
 CONTROLLING = {"running", "reacquiring"}
-ACTIVE = CONTROLLING | {"ready", "paused", "transfer"}
+ACTIVE = CONTROLLING | {"ready", "paused", "line_complete", "transfer"}
 
 
 class MouseInput(c.Structure):
@@ -92,10 +93,13 @@ class FlightInput:
         self.send(Input(0, InputData(mouse=MouseInput(delta, 0, 0, flags))))
 
     def manual_control(self, ignore_forward, ignore_backward):
+        if not ignore_backward and self.key_state(ord("S")) & 0x8000:
+            return "brake"
         keys = (0x01, 0x02, 0x11, 0x12, 0x20, ord("A"), ord("D"))
-        return any(self.key_state(key) & 0x8000 for key in keys) or (
-            not ignore_forward and bool(self.key_state(ord("W")) & 0x8000)) or (
-            not ignore_backward and bool(self.key_state(ord("S")) & 0x8000))
+        if any(self.key_state(key) & 0x8000 for key in keys) or (
+                not ignore_forward and self.key_state(ord("W")) & 0x8000):
+            return "other"
+        return None
 
 
 def bearing(first, second):
@@ -120,7 +124,7 @@ class RouteFlight:
         self.lock = Lock()
         self.input = None
         self.thread = None
-        self.abort_key = GlobalHotkey(3, action=self.abort)
+        self.next_line_key = GlobalHotkey(3, action=self.next_line)
         self.toggle_key = GlobalHotkey(4, action=self.toggle)
         self.samples = None, None
         self.status = ("idle", "", 0, 0, None, None, 0)
@@ -160,7 +164,7 @@ class RouteFlight:
         try:
             if self.input is None:
                 self.input = FlightInput()
-            for hotkey, key in ((self.abort_key, "="), (self.toggle_key, "-")):
+            for hotkey, key in ((self.next_line_key, "="), (self.toggle_key, "-")):
                 if not hotkey.start(key):
                     self.release_hotkeys()
                     return f"无法注册全局快捷键 {key}，请检查是否被占用"
@@ -171,7 +175,11 @@ class RouteFlight:
 
         with self.lock:
             same_route = self.phase == "aborted" and self.region == region and self.lines == lines
-            self.line, self.completed = (self.line, self.completed) if same_route else (0, 0)
+            if same_route:
+                self.line = self.rearm_line
+            else:
+                self.line = 0
+                self.completed_lines = set()
             self.can_choose_line = not same_route or self.can_choose_line
             self.region = region
             self.scale = meters_per_pixel
@@ -190,7 +198,7 @@ class RouteFlight:
 
     def release_hotkeys(self):
         self.toggle_key.stop()
-        self.abort_key.stop()
+        self.next_line_key.stop()
 
     def close(self):
         self.abort()
@@ -204,7 +212,7 @@ class RouteFlight:
         if phase in ACTIVE:
             start = tuple(value / self.scale for value in self.lines[self.line][0])
         line_number = self.line + 1
-        status = phase, message, self.completed, len(self.lines), self.region, start, line_number
+        status = phase, message, len(self.completed_lines), len(self.lines), self.region, start, line_number
         if status != self.status:
             self.status = status
             logging.info("沿路线飞行 第 %s/%s 条 %s", min(self.line + 1, len(self.lines)),
@@ -279,9 +287,14 @@ class RouteFlight:
         with self.lock:
             self.stop_motion(perf_counter())
             if self.phase in ACTIVE:
+                self.rearm_line = (self.line + (self.phase == "line_complete")) % len(self.lines)
                 self.set_phase("aborted", "已中止")
 
-    def pause(self, reason, now):
+    def pause(self, reason, now, *, allow_finish=False):
+        distance = self.distance_to_finish(now) if allow_finish else None
+        if distance is not None:
+            self.finish_leg(now, distance)
+            return
         self.stop_motion(now)
         self.set_phase("paused", reason + "，按 - 继续")
 
@@ -289,12 +302,40 @@ class RouteFlight:
         with self.lock:
             now = perf_counter()
             if self.phase in CONTROLLING:
-                self.pause("已手动暂停", now)
-            elif self.phase in ACTIVE and self.forward_until is None:
+                self.pause("已手动暂停", now, allow_finish=self.phase == "running")
+            elif self.phase in {"ready", "paused", "transfer"} and self.forward_until is None:
                 if self.brake_until is not None:
                     self.set_phase(self.phase, "正在停飞，稍后按 - 继续")
                 else:
                     self.start_leg(now)
+
+    def next_line(self):
+        with self.lock:
+            if self.phase not in ACTIVE or len(self.lines) < 2:
+                return
+            now = perf_counter()
+            distance = self.distance_to_finish(now) if self.phase in {"running", "paused"} else None
+            if distance is not None:
+                self.finish_leg(now, distance)
+            self.stop_motion(now)
+            if self.line not in self.completed_lines and self.phase != "transfer":
+                logging.info("沿路线飞行 第 %s/%s 条手动跳过", self.line + 1, len(self.lines))
+            self.line = (self.line + 1) % len(self.lines)
+            self.waypoint = 1
+            self.can_choose_line = False
+            self.set_phase("transfer", "已切换路线，手动传送到本条附近后按 -")
+
+    def distance_to_finish(self, now):
+        current, _ = self.samples
+        if current is None:
+            return None
+        at, client, generation, fix, _ = current
+        if (not fix or not client or client != self.client or generation != self.generation
+                or fix.region != self.region or now - at > MAX_SAMPLE_AGE
+                or self.input.foreground() != client[0]):
+            return None
+        distance = math.dist((fix.x * self.scale, fix.y * self.scale), self.lines[self.line][-1])
+        return distance if distance <= FINISH_RADIUS else None
 
     def start_leg(self, now):
         current, previous = self.samples
@@ -407,9 +448,10 @@ class RouteFlight:
             self.pause("小地图定位中断", now)
         elif client != self.client or generation != self.generation or (fix and fix.region != self.region):
             self.pause("地图或游戏窗口已变化", now)
-        elif self.input.manual_control(self.forward_until is not None or now - self.released_at < KEY_UP_SETTLE,
-                                       self.brake_until is not None or now - self.brake_released_at < KEY_UP_SETTLE):
-            self.pause("检测到手动操作", now)
+        elif manual := self.input.manual_control(
+                self.forward_until is not None or now - self.released_at < KEY_UP_SETTLE,
+                self.brake_until is not None or now - self.brake_released_at < KEY_UP_SETTLE):
+            self.pause("检测到手动操作", now, allow_finish=manual == "brake" and self.phase == "running")
         elif self.phase == "reacquiring" and now - self.reacquire_at >= REACQUIRE_TIMEOUT:
             self.pause("小地图重定位超时", now)
         elif not fix:
@@ -491,10 +533,11 @@ class RouteFlight:
             self.set_phase("running", "已接入，正在沿路线飞行")
         max_deviation = self.best_join_distance + MAX_DEVIATION if self.joining_route else MAX_DEVIATION
         if deviation > max_deviation:
-            self.pause(f"距当前路线 {deviation:.0f} 米，偏离过远", now)
+            self.pause(f"距当前路线 {deviation:.0f} 米，偏离过远", now,
+                       allow_finish=final and not self.joining_route)
             return
         if not self.joining_route and final and along > length + 7:
-            self.pause("已飞过终点，请手动飞回路线后继续", now)
+            self.pause("已飞过终点，请手动飞回路线后继续", now, allow_finish=True)
             return
         if self.joining_route:
             progressed = deviation <= self.best_join_distance - MIN_ROUTE_PROGRESS
@@ -509,7 +552,8 @@ class RouteFlight:
             self.progress_at = now
             self.rotation_since_progress = 0
         elif now - self.progress_at > 16:
-            self.pause("长时间未接近路线" if self.joining_route else "长时间未沿路线前进", now)
+            self.pause("长时间未接近路线" if self.joining_route else "长时间未沿路线前进", now,
+                       allow_finish=final and not self.joining_route)
             return
 
         if self.forward_until is None:
@@ -621,14 +665,14 @@ class RouteFlight:
         else:
             self.last_turn = now, yaw, counts
 
-    def finish_leg(self, now):
+    def finish_leg(self, now, distance=None):
         self.stop_motion(now)
-        self.completed += 1
-        if self.line + 1 == len(self.lines):
-            count = len(self.lines)
-            message = "全部完成" if self.completed == count else f"路线结束 · 本次完成 {self.completed}/{count} 条"
-            self.set_phase("complete", message)
+        self.completed_lines.add(self.line)
+        if distance is not None:
+            logging.info("沿路线飞行 第 %s/%s 条在距终点 %.1f 米处停飞并完成",
+                         self.line + 1, len(self.lines), distance)
+        if len(self.lines) == 1:
+            self.set_phase("complete", "全部完成")
         else:
-            self.line += 1
-            self.waypoint = 1
-            self.set_phase("transfer", "本条已完成，手动传送到下一条起点后按 -")
+            result = "全部完成" if len(self.completed_lines) == len(self.lines) else "本条已完成"
+            self.set_phase("line_complete", result + "，按 = 切换下一条")

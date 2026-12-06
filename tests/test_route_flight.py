@@ -76,7 +76,7 @@ class RouteFlightTests(unittest.TestCase):
     def setUp(self):
         self.flight = RouteFlight(Event())
         self.flight.thread = Mock()  # Tick the controller against a simulated clock.
-        self.flight.abort_key = Mock()
+        self.flight.next_line_key = Mock()
         self.flight.toggle_key = Mock()
         self.flight.input = self.game = SimulatedFlight()
 
@@ -94,6 +94,10 @@ class RouteFlightTests(unittest.TestCase):
     def toggle(self, at):
         with patch("bsm.route_flight.perf_counter", return_value=at):
             self.flight.toggle()
+
+    def next_line(self, at):
+        with patch("bsm.route_flight.perf_counter", return_value=at):
+            self.flight.next_line()
 
     def run_leg(self, at):
         for step in range(1, 2501):
@@ -113,21 +117,31 @@ class RouteFlightTests(unittest.TestCase):
         self.assertIsNone(self.flight.arm("xysg", strokes, 1))
         self.start()
         at = self.run_leg(1)
-        self.assertEqual(self.flight.status[:1], ("transfer",), self.flight.status)
+        self.assertEqual(self.flight.status[:1], ("line_complete",), self.flight.status)
         self.assertEqual(self.flight.status[2:4], (1, 2))
         self.assertFalse(self.game.held)
         self.assertGreater(len(self.game.turns), 2)
         self.assertEqual(self.game.moves, [True, False])
         self.flight.tick(at + .5)
         self.assertFalse(self.game.held)
+        self.toggle(at + .5)
+        self.assertEqual(self.flight.status[0], "line_complete")
+        self.next_line(at + .5)
+        self.assertEqual(self.flight.status[0], "transfer")
+        self.assertEqual(self.flight.status[-1], 2)
         self.game.position = (150, 100)
         self.start(at + 1)
-        self.run_leg(at + 1)
-        self.assertEqual(self.flight.status[:1], ("complete",), self.flight.status)
+        finished_at = self.run_leg(at + 1)
+        self.assertEqual(self.flight.status[:4], ("line_complete", "全部完成，按 = 切换下一条", 2, 2))
         self.assertFalse(self.game.held)
+        self.next_line(finished_at + .5)
+        self.assertEqual(self.flight.status[2:], (2, 2, "xysg", (0, 0), 1))
+        self.game.position = (0, 0)
+        self.start(finished_at + 1)
+        self.assertEqual(self.flight.status[-1], 1)
 
     def test_pause_resume_abort_and_lost_fix_release_forward(self):
-        self.flight.arm("xysg", [{"points": [(0, 0), (40, 0)]}], 1)
+        self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
         self.start()
         self.sample(1.2)
         self.flight.tick(1.2)
@@ -282,7 +296,7 @@ class RouteFlightTests(unittest.TestCase):
         self.assertEqual(self.flight.status[2:4], (0, 2))
         self.assertEqual(self.flight.status[-1], 2)
         end_at = self.run_leg(1)
-        self.assertEqual(self.flight.status[:4], ("complete", "路线结束 · 本次完成 1/2 条", 1, 2))
+        self.assertEqual(self.flight.status[:4], ("line_complete", "本条已完成，按 = 切换下一条", 1, 2))
         self.flight.tick(end_at + .3)
         self.assertEqual(self.game.brakes, [True, False])
 
@@ -304,6 +318,66 @@ class RouteFlightTests(unittest.TestCase):
         self.run_leg(1)
         self.assertEqual(self.flight.status[0], "complete", self.flight.status)
         self.assertEqual(self.game.moves, [True, False])
+
+    def test_stopping_at_100_meters_completes_line_but_101_meters_pauses(self):
+        for endpoint, expected in ((100, "line_complete"), (101, "paused")):
+            with self.subTest(endpoint=endpoint):
+                self.setUp()
+                self.flight.arm("xysg", [{"points": [(0, 0), (endpoint, 0)]},
+                                         {"points": [(0, 500), (100, 500)]}], 1)
+                self.start()
+                self.sample(1.2)
+                self.flight.tick(1.2)
+                self.toggle(1.25)
+                self.assertEqual(self.flight.status[0], expected)
+                self.assertEqual(self.flight.status[2], int(expected == "line_complete"))
+                self.assertEqual(self.game.moves, [True, False])
+
+    def test_switching_before_finishing_selects_next_line_without_counting_skip(self):
+        strokes = [{"points": [(0, 0), (200, 0)]}, {"points": [(0, 500), (200, 500)]}]
+        self.flight.arm("xysg", strokes, 1)
+        self.start()
+        self.sample(1.2)
+        self.flight.tick(1.2)
+        self.next_line(1.25)
+        self.assertEqual(self.flight.status[0], "transfer")
+        self.assertEqual(self.flight.status[2:], (0, 2, "xysg", (0, 500), 2))
+        self.assertEqual(self.game.moves, [True, False])
+        self.game.position = (0, 500)
+        self.start(2)
+        self.assertEqual(self.flight.line, 1)
+
+    def test_can_cycle_line_selection_before_flying(self):
+        strokes = [{"points": [(0, y), (100, y)]} for y in (0, 100, 200)]
+        self.flight.arm("xysg", strokes, 1)
+        for step, line_number in enumerate((2, 3, 1, 2), 1):
+            self.next_line(step)
+            self.assertEqual(self.flight.status[2:], (0, 3, "xysg", (0, (line_number - 1) * 100), line_number))
+        self.assertEqual(self.game.moves, [])
+
+    def test_passing_the_end_off_center_completes_when_flight_stops(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (100, 0)]},
+                                 {"points": [(0, 500), (200, 500)]}], 1)
+        self.game.position = (90, 12)
+        self.start()
+        self.sample(1.2)
+        self.flight.tick(1.2)
+        self.game.position = (109, 12)
+        self.sample(1.4)
+        self.flight.tick(1.4)
+        self.assertEqual(self.flight.status[:4], ("line_complete", "本条已完成，按 = 切换下一条", 1, 2))
+        self.assertEqual(self.game.moves, [True, False])
+
+    def test_manual_brake_key_near_finish_completes_line(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (180, 0)]}], 1)
+        self.game.position = (110, 0)
+        self.start()
+        self.sample(1.2)
+        self.flight.tick(1.2)
+        self.game.manual_control = Mock(return_value="brake")
+        self.flight.tick(1.25)
+        self.assertEqual(self.flight.status[0], "complete")
+        self.assertEqual(self.flight.status[2], 1)
 
     def test_digits_cycle_with_independent_delays_while_flying(self):
         self.game.yaw = 90
