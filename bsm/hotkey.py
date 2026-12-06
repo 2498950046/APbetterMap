@@ -10,6 +10,7 @@ from . import capture
 WM_QUIT, WM_HOTKEY = 0x12, 0x312
 MODIFIERS = {"Ctrl": 0x0002, "Alt": 0x0001, "Shift": 0x0004}
 DEFAULT_OVERLAY_KEY, DEFAULT_DONE_KEY = "Ctrl+Alt+M", "Ctrl+Alt+D"
+ROUTE_KEYS = {"-": 0xBD, "=": 0xBB}  # VK_OEM_MINUS, VK_OEM_PLUS
 
 
 def parse_hotkey(value):
@@ -46,18 +47,20 @@ def event_hotkey(keycode, state):
 
 
 class GlobalHotkey:
-    def __init__(self, binding_id=1):
+    def __init__(self, binding_id=1, *, action=None):
         self.binding_id = binding_id
         self.events = SimpleQueue()
+        self.action = action
         self.binding = None
 
     def start(self, combo):
-        combo = parse_hotkey(combo)
+        combo = combo if self.action is not None and combo in ROUTE_KEYS else parse_hotkey(combo)
         if combo is None:
             return False
         if self.binding and self.binding.combo == combo:
             return True
-        replacement = _Binding(combo, self.events, self.binding_id)
+        replacement = _Binding(combo, self.action if self.action is not None else
+                               lambda: self.events.put("toggle"), self.binding_id)
         replacement.start()
         replacement.ready.wait()
         if not replacement.registered:
@@ -74,11 +77,11 @@ class GlobalHotkey:
 
 
 class _Binding(Thread):
-    def __init__(self, combo, events, binding_id):
-        super().__init__(daemon=True, name="悬浮窗快捷键")
+    def __init__(self, combo, action, binding_id):
+        super().__init__(daemon=True, name=f"全局快捷键 {combo}")
         self.binding_id = binding_id
         self.combo = combo
-        self.events = events
+        self.action = action
         self.ready = Event()
         self.registered = False
         self.thread_id = None
@@ -95,7 +98,9 @@ class _Binding(Thread):
             self.thread_id = capture.thread_id()
             *mods, key = self.combo.split("+")
             flags = 0x4000 | sum(MODIFIERS[mod] for mod in mods)  # MOD_NOREPEAT
-            virtual_key = ord(key) if len(key) == 1 else 0x6F + int(key[1:])
+            virtual_key = ROUTE_KEYS.get(key)
+            if virtual_key is None:
+                virtual_key = ord(key) if len(key) == 1 else 0x6F + int(key[1:])
             self.registered = bool(register(None, self.binding_id, flags, virtual_key))
         finally:
             self.ready.set()
@@ -103,7 +108,7 @@ class _Binding(Thread):
             try:
                 while receive(c.byref(msg), None, 0, 0) > 0:
                     if msg.message == WM_HOTKEY and msg.wParam == self.binding_id:
-                        self.events.put("toggle")
+                        self.action()
             finally:
                 unregister(None, self.binding_id)
 

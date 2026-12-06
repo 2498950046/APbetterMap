@@ -111,3 +111,17 @@ class WithdrawnOverlayTests(unittest.TestCase):
         self.assertEqual(draw(1.5), second)
         self.assertNotEqual(draw(1.51, stale=True), second)
         self.assertFalse(capture.visible(overlay.hwnd))
+
+    def test_flight_notice_persists_until_replaced_by_timed_notice(self):
+        overlay = self.overlay
+        overlay.create()
+        overlay.show_flight_notice("自动寻路 · 等待开始", "距路线 35 米")
+        overlay.draw_flight_notice(30, 180)
+        canvas = overlay.canvas
+        self.assertEqual(canvas.itemcget(overlay.flight_notice_text, "text"), "距路线 35 米")
+        self.assertEqual(canvas.itemcget(overlay.flight_notice_bg, "state"), "normal")
+        overlay.show_flight_notice("自动寻路 · 已中止", "已完成 0/3 条", 40)
+        overlay.draw_flight_notice(39, 180)
+        self.assertEqual(canvas.itemcget(overlay.flight_notice_title, "text"), "自动寻路 · 已中止")
+        overlay.draw_flight_notice(40, 180)
+        self.assertEqual(canvas.itemcget(overlay.flight_notice_bg, "state"), "hidden")

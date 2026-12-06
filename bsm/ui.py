@@ -27,6 +27,7 @@ from . import migrate
 from .overlay import OverlayWindow, WARNING, short_tracker_status
 from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
+from .route_flight import ACTIVE as FLIGHT_ACTIVE
 from .render import (GAME_PIN_STYLE, KIBO_AREA_COLOR, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
                      clear_region_render_cache,
                      clipped_route, kibo_area_label, pin, player_marker, preset_route_layer, scale_pill,
@@ -117,6 +118,9 @@ class MapWindow:
         self.route_presets = load_route_presets()
         self.preset_ui_key = self.preset_map_cache = None
         self.route_share_card = self.route_share_job = None
+        self.route_flight = getattr(worker, "route_flight", None)
+        self.flight_ui_state = None
+        self.flight_choices_key = None
         saved_window = self.store.data.get("game_window")
         self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
         self.game_missing_since = None
@@ -633,6 +637,7 @@ class MapWindow:
                     self.route_draw_button = button
         ttk.Label(tab, text="短路线复制分享码；长路线请「导出路线」",
                   style="Muted.TLabel", wraplength=px(250)).pack(anchor="w", pady=(0, 8))
+        self.build_route_flight(tab)
         ttk.Label(tab, text="预设路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
         ttk.Label(tab, text="点击路线名可叠加显示", style="Muted.TLabel",
                   wraplength=px(250)).pack(anchor="w")
@@ -644,6 +649,95 @@ class MapWindow:
         self.preset_canvas.bind("<Configure>", lambda event: self.preset_canvas.itemconfigure(window, width=event.width))
         self.preset_rows.bind("<Configure>", lambda _: self.preset_canvas.configure(
             scrollregion=self.preset_canvas.bbox("all")))
+
+    def build_route_flight(self, tab):
+        if self.route_flight is None:
+            return
+        ttk.Label(tab, text="沿路线飞行", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        self.flight_choice = ttk.Combobox(tab, state="readonly", height=8)
+        self.flight_choice.pack(fill="x", pady=(2, 4))
+        row = ttk.Frame(tab)
+        row.pack(fill="x")
+        self.flight_arm = Pill(row, self.arm_route_flight, "准备路线", compact=True)
+        self.flight_arm.pack(side="left", padx=(0, px(4)))
+        self.flight_abort = Pill(row, self.route_flight.abort, "中止  =", compact=True)
+        self.flight_abort.pack(side="left")
+        ttk.Label(tab, text="- 开始／暂停／继续", style="Muted.TLabel").pack(anchor="w")
+        self.flight_status = ttk.Label(tab, style="Muted.TLabel", wraplength=px(250))
+        self.flight_status.pack(anchor="w", pady=(0, 8))
+        self.refresh_flight_choices()
+        self.poll_route_flight()
+
+    def refresh_flight_choices(self):
+        if self.route_flight is None:
+            return
+        drawings = self.store.data["drawings"].get(self.region, ())
+        presets = [(key, route) for key, route in self.route_presets.items()
+                   if route["region"] == self.region]
+        key = self.region, tuple(stroke["id"] for stroke in drawings)
+        if key == self.flight_choices_key:
+            return
+        self.flight_choices_key = key
+        previous_index = self.flight_choice.current()
+        previous_key = self.flight_choices[previous_index][0] if previous_index >= 0 else None
+        choices = []
+        if drawings:
+            choices.append(("mine", f"我的路线（{len(drawings)} 条）", drawings))
+            if len(drawings) > 1:
+                choices.extend((stroke["id"], f"我的路线 · 第 {index} 条", (stroke,))
+                               for index, stroke in enumerate(drawings, 1))
+        choices.extend((key, route["name"], route["strokes"]) for key, route in presets)
+        self.flight_choices = choices
+        self.flight_choice.configure(values=[name for _, name, _ in choices])
+        if choices:
+            self.flight_choice.current(next((i for i, item in enumerate(choices) if item[0] == previous_key), 0))
+        else:
+            self.flight_choice.set("")
+        self.flight_arm.set_enabled(bool(choices) and self.route_flight.status[0] not in FLIGHT_ACTIVE)
+
+    def arm_route_flight(self):
+        index = self.flight_choice.current()
+        if index < 0 or self.region not in METERS_PER_PIXEL:
+            self.show_flight_error("本图没有可飞行的路线")
+            return
+        _, _, strokes = self.flight_choices[index]
+        error = self.route_flight.arm(self.region, strokes, METERS_PER_PIXEL[self.region])
+        if error:
+            self.show_flight_error(error)
+            return
+        self.poll_route_flight()
+
+    def show_flight_error(self, message):
+        self.flight_status.configure(text=message)
+        self.overlay.show_flight_notice("自动寻路 · 无法准备", message, perf_counter() + 10)
+
+    def poll_route_flight(self):
+        if self.route_flight is None:
+            return
+        state = self.route_flight.status
+        if state == self.flight_ui_state:
+            return
+        self.flight_ui_state = state
+        phase, message, completed, count, _, _, line_number = state
+        active = phase in FLIGHT_ACTIVE
+        if not active:
+            self.route_flight.release_hotkeys()
+        self.flight_choice.configure(state="disabled" if active else "readonly")
+        self.flight_arm.set_enabled(bool(self.flight_choices) and not active)
+        self.flight_abort.set_enabled(active)
+        if active and phase != "ready":
+            message = f"第 {line_number}/{count} 条 · {message}"
+        elif phase == "aborted":
+            message = f"{message} · 已完成 {completed}/{count} 条"
+        self.flight_status.configure(text=message)
+        titles = {"ready": "等待开始", "running": "飞行中", "reacquiring": "重新定位中",
+                  "paused": "已暂停", "transfer": "等待传送", "complete": "已结束", "aborted": "已中止"}
+        title = titles.get(phase)
+        if active:
+            message += "\n- 暂停 · = 中止" if phase in {"running", "reacquiring"} else "\n= 中止"
+        self.overlay.show_flight_notice(f"自动寻路 · {title}" if title else None, message,
+                                        None if active else perf_counter() + 10)
+        self.request_draw()
 
     def scroll_canvas(self, parent):
         canvas = tk.Canvas(parent, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER,
@@ -665,6 +759,7 @@ class MapWindow:
         count = len(self.store.data["drawings"].get(self.region, ()))
         self.my_routes_info.configure(
             text=f"本图 {count} 条" if count else "本图还没有路线")
+        self.refresh_flight_choices()
         self.refresh_preset_rows()
 
     def shown_presets(self, region):
@@ -3976,6 +4071,7 @@ class MapWindow:
             elif self.current_tab == "routes" and now >= self.sweep_list_next:
                 self.sweep_list_next = now + 1
                 self.refresh_routes_ui()
+            self.poll_route_flight()
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -4100,6 +4196,16 @@ class MapWindow:
             self.draw_presets(width, height, zoom)
             self.draw_drawings(screen, view)
         self.draw_trail(screen)
+        c.delete("flight-start")
+        if self.flight_ui_state:
+            phase, _, _, _, region, start, _ = self.flight_ui_state
+            if start and region == self.region and phase in {"ready", "transfer"}:
+                x, y = screen(*start)
+                if 0 <= x <= width and 0 <= y <= height:
+                    r = px(10)
+                    c.create_oval(x-r, y-r, x+r, y+r, width=3, outline=C.ACCENT, tags="flight-start")
+                    c.create_text(x, y-r-3, anchor="s", text="飞行起点", fill=C.TEXT,
+                                  font=widgets.FONT, tags="flight-start")
         if self.done_flash and self.done_flash[0] == self.region:
             _, point = self.done_flash
             x, y = screen(point.x, point.y)
@@ -4707,6 +4813,8 @@ class MapWindow:
                 setattr(self, name, None)
 
     def close(self):
+        if self.route_flight is not None:
+            self.route_flight.abort()
         if self.lan:
             self.drain_lan_actions(128)
         # 记下当前区域的缩放（主窗口 + 悬浮窗），下次进入该区域时沿用

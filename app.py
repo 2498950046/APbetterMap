@@ -21,6 +21,7 @@ from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
+from bsm.route_flight import ACTIVE as FLIGHT_ACTIVE, RouteFlight
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -111,6 +112,7 @@ class LiveWorker:
         self.events = LiveEvents()
         self.selection = SimpleQueue()
         self.stop = Event()
+        self.route_flight = RouteFlight(self.stop)
         self.sweep_active = Event()
         self.mount_reset = Event()  # 界面「重新识别」：清掉骑乘识别的去抖状态
         self.auto_done_options = False, None
@@ -327,6 +329,7 @@ class LiveWorker:
                     try:
                         self.track(capture, matcher)
                     finally:
+                        self.route_flight.sample(perf_counter(), None, None, None)
                         capture.close()
                     return
                 except Exception:
@@ -658,6 +661,12 @@ class LiveWorker:
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if foreground and isinstance(capture, Capture):
                 foreground = capture.foreground_now()
+            flight_fix = fix if located and not calibrating and not tracker.provisional else None
+            flight_searching = (foreground and not calibrating and frame is not None and tracker.visible
+                                and (state in {"搜索中", "跟踪中(弱)", "未定位"}
+                                     or (located and tracker.provisional)))
+            self.route_flight.sample(start, capture.client_key if foreground else None,
+                                     generation, flight_fix, searching=flight_searching)
             recording = self.sweep_active.is_set() and foreground
             if not recording or not located or capture.client_key != previous_key:
                 sweep.break_coverage()
@@ -715,7 +724,11 @@ class LiveWorker:
                     for observed, values in diagnostic_transitions],
             )
             self.diagnostic_snapshot = image, foreground, visible, metadata
-            period = 1 if capture_state == "未找到游戏" else self.period
+            period = self.period
+            if capture_state == "未找到游戏":
+                period = 1
+            elif self.route_flight.phase in FLIGHT_ACTIVE:
+                period = min(period, .20)
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
 
@@ -1099,6 +1112,9 @@ def run_window():
         window.search_migration()
         root.mainloop()
     finally:
+        if "worker" in locals():
+            worker.stop.set()
+            worker.route_flight.close()
         hotkey.stop()
         done_hotkey.stop()
         kernel.CloseHandle(w.HANDLE(_mutex))

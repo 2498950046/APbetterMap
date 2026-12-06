@@ -131,6 +131,8 @@ class OverlayWindow:
         self.draw_key = self.crop_key = self.chrome_key = None
         self.next_draw = 0
         self.toast = None
+        self.flight_notice = None
+        self.flight_notice_key = None
         self.hotkey_hint_until = 0
         self.shown_game = None
 
@@ -156,6 +158,11 @@ class OverlayWindow:
         self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
         self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
                                              font=("Microsoft YaHei UI", 9))
+        self.flight_notice_bg = canvas.create_rectangle(0, 0, 0, 0, state="hidden")
+        self.flight_notice_title = canvas.create_text(0, 0, anchor="nw", state="hidden",
+                                                      font=("Microsoft YaHei UI", 9, "bold"))
+        self.flight_notice_text = canvas.create_text(0, 0, anchor="nw", state="hidden",
+                                                     font=("Microsoft YaHei UI", 9))
 
         # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
         version = tk.TkVersion
@@ -349,6 +356,35 @@ class OverlayWindow:
         self.draw(now, *rect[2:], fix is None, maps, pins, revision)
 
         self.draw_toast(now, *rect[2:])
+        self.draw_flight_notice(now, rect[2])
+
+    def show_flight_notice(self, title, detail, deadline=None):
+        self.flight_notice = (title, detail, deadline) if title else None
+
+    def draw_flight_notice(self, now, width):
+        notice = self.flight_notice
+        if notice and notice[2] is not None and now >= notice[2]:
+            self.flight_notice = notice = None
+        key = (notice, width, C.name) if notice is not None else None
+        if key == self.flight_notice_key:
+            return
+        self.flight_notice_key = key
+        canvas = self.canvas
+        if notice is None:
+            for item in (self.flight_notice_bg, self.flight_notice_title, self.flight_notice_text):
+                canvas.itemconfigure(item, state="hidden")
+            return
+        title, detail, _ = notice
+        left, top = 8, 27
+        canvas.coords(self.flight_notice_title, left + 7, top + 4)
+        canvas.itemconfigure(self.flight_notice_title, text=title, fill=C.ACCENT_TEXT, state="normal")
+        canvas.coords(self.flight_notice_text, left + 7, canvas.bbox(self.flight_notice_title)[3] + 2)
+        canvas.itemconfigure(self.flight_notice_text, text=detail, fill=C.TEXT, width=max(1, width - 30),
+                             state="normal")
+        canvas.coords(self.flight_notice_bg, left, top, width - left, canvas.bbox(self.flight_notice_text)[3] + 5)
+        canvas.itemconfigure(self.flight_notice_bg, fill=C.PANEL, outline=C.BORDER, state="normal")
+        for item in (self.flight_notice_bg, self.flight_notice_title, self.flight_notice_text):
+            canvas.tag_raise(item)
 
     def show_toast(self, message, deadline):
         if self.shown:
