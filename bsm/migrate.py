@@ -13,7 +13,7 @@ from PIL import Image
 from . import config
 from .explore import ExploreGrid
 from .mapdata import REGIONS
-from .store import PROGRESS_KEYS, _read_profile, sanitize
+from .store import _read_profile, sanitize
 
 MAX_DIRS = 5000
 KNOWN_FOLDERS = (
@@ -31,6 +31,7 @@ class Candidate:
     explored: int
     mtime: float
     catches: int = 0
+    kibo_areas: int = 0
 
 
 def _user_folders():
@@ -95,10 +96,11 @@ def _read_progress(folder, deadline=float("inf")):
                 if encoded := grid.export():
                     explored[region] = encoded
                     mtime = max(mtime, info.st_mtime)
-    counts = [sum(map(len, data[key].values())) for key in PROGRESS_KEYS] + [len(explored)]
+    counts = [sum(map(len, data[key].values())) for key in ("done", "markers", "drawings")]
+    kibo_areas = sum(map(len, data["special_kibo_areas"].values()))
     catches = len(data["sweep"]["catches"])
-    if any(counts) or catches:
-        return Candidate(folder, *counts, mtime, catches), {**data, "explored": explored}
+    if any(counts) or explored or catches or kibo_areas:
+        return Candidate(folder, *counts, len(explored), mtime, catches, kibo_areas), {**data, "explored": explored}
     return None
 
 

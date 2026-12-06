@@ -1,6 +1,5 @@
-"""Recognize the special-kibo icon in an existing minimap crop."""
+"""Recognize the special-kibo icon in the minimap or game view."""
 
-from collections import deque
 from pathlib import Path
 import sys
 
@@ -10,6 +9,7 @@ import numpy as np
 from .calibrate import FRAME_SIZE
 
 DETECT_INTERVAL = 0.25
+SCENE_INTERVAL = 1.0
 ALERT_WINDOW = 3
 REARM = 60
 MIN_TEMPLATE_SIZE = 16
@@ -18,6 +18,7 @@ MIN_PURPLE = 40
 MIN_WARM = 8
 PURPLE_LOWER, PURPLE_UPPER = (115, 71, 121), (150, 255, 255)
 WARM_LOWER, WARM_UPPER = (5, 121, 151), (28, 255, 255)
+SCENE_BLUE_LOWER, SCENE_BLUE_UPPER = (100, 55, 150), (155, 255, 255)
 
 
 def load_template():
@@ -61,6 +62,83 @@ def detect_score(frame_bgr, template, *, scaled_templates=None):
         dx, dy = width // 4, height // 4
         scores[max(0, y-dy):y+dy+1, max(0, x-dx):x+dx+1] = -1
     return False, best_score
+
+
+def detect_scene(frame, template):
+    """Find blue-purple icon candidates, then match the purple and gold emblem locally."""
+    height, width = frame.shape[:2]
+    base_scale = min(height / 1200, width / 1920)
+    # Cap the cost on large displays without changing the template's reference size.
+    if base_scale > 1:
+        frame = cv2.resize(frame, (round(width / base_scale), round(height / base_scale)),
+                           interpolation=cv2.INTER_AREA)
+        base_scale = 1.0
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    blue = cv2.inRange(hsv, SCENE_BLUE_LOWER, SCENE_BLUE_UPPER)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(blue)
+    templates = []
+    for multiplier in (.8, .95, 1.1, 1.25, 1.45):
+        scale = multiplier * base_scale
+        size = max(12, round(template.shape[1] * scale)), max(12, round(template.shape[0] * scale))
+        templates.append(cv2.resize(template, size, interpolation=cv2.INTER_LINEAR))
+    margin = max(14, round(40 * base_scale))
+    best = 0.0
+    for (x, y), (_, _, w, h, area) in zip(centers[1:], stats[1:]):
+        if not (90 * base_scale**2 <= area <= 680 * base_scale**2
+                and .45 * h <= w <= 1.3 * h and h <= 43 * base_scale):
+            continue
+        x, y = round(x), round(y)
+        patch = frame[max(0, y-margin):y+margin, max(0, x-margin):x+margin]
+        for resized in templates:
+            th, tw = resized.shape[:2]
+            if th > patch.shape[0] or tw > patch.shape[1]:
+                continue
+            _, score, _, (tx, ty) = cv2.minMaxLoc(cv2.matchTemplate(patch, resized, cv2.TM_CCOEFF_NORMED))
+            best = max(best, score)
+            if score >= .61:
+                left, top = max(0, x-margin) + tx, max(0, y-margin) + ty
+                if not (left <= x < left + tw and top <= y < top + th):
+                    continue
+                icon = hsv[top:top+th, left:left+tw]
+                purple = cv2.countNonZero(cv2.inRange(icon, PURPLE_LOWER, PURPLE_UPPER))
+                warm = cv2.countNonZero(cv2.inRange(icon, WARM_LOWER, WARM_UPPER))
+                if purple >= 28 * base_scale**2 and warm >= 6 * base_scale**2:
+                    return True, score
+    return False, best
+
+
+class Sighting:
+    """One continuous sighting shared by both detectors."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.hits = {}
+        self.confirmed_sources = set()
+        self.last_hit = None
+        self.alerted = False
+        self.mapped = False
+
+    def interrupt(self, source):
+        self.hits.pop(source, None)
+        self.confirmed_sources.discard(source)
+
+    def observe(self, source, hit, now):
+        if not hit:
+            return False
+        if self.last_hit is not None and now - self.last_hit > ALERT_WINDOW:
+            self.reset()
+        previous = self.hits.get(source)
+        self.hits[source] = self.last_hit = now
+        if previous is not None and now - previous <= ALERT_WINDOW:
+            self.confirmed_sources.add(source)
+            return True
+        self.confirmed_sources.discard(source)
+        return False
+
+    def recently_confirmed(self, now):
+        return any(now - self.hits[source] <= ALERT_WINDOW for source in self.confirmed_sources)
 
 
 class SpecialKiboMonitor:

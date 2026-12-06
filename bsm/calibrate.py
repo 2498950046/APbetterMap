@@ -111,6 +111,34 @@ def detect_minimap(client_bgr, client_size=None):
     return detection
 
 
+def refine_selected_minimap(frame, bounds):
+    """Find the circular HUD close to the user's rectangle, in client coordinates."""
+    x1, y1, x2, y2 = bounds
+    width, height = x2 - x1, y2 - y1
+    if min(width, height) < 24 or min(width, height) < .8 * max(width, height):
+        return None
+    radius = (width + height) / 4
+    margin = round(.35 * radius)
+    left, top = max(0, x1 - margin), max(0, y1 - margin)
+    area = frame[top:y2+margin, left:x2+margin]
+    gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    prior = ((x1 + x2) / 2 - left, (y1 + y2) / 2 - top, radius)
+    steps = np.arange(-4, 5, dtype=np.float32) * (.03 * radius)
+    offsets = np.array(np.meshgrid(steps, steps, steps, indexing="ij")).reshape(3, -1).T
+    candidates = np.asarray(prior, dtype=np.float32) + offsets
+    scores, quadrants = _ridge(gray, candidates)
+    for index in np.argsort(scores)[-12:][::-1]:
+        if scores[index] < 4:
+            break
+        if quadrants[index] < 3:
+            continue
+        circle = _register(gray, *map(float, candidates[index]))
+        if circle and minimap_visible(crop_roi(area, roi_bounds(*circle))):
+            x, y, r = circle
+            return x + left, y + top, r
+    return None
+
+
 def game_viewport(frame):
     """Return the stream rectangle as (left, top, width, height)."""
     height, width = frame.shape[:2]

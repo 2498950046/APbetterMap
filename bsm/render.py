@@ -17,6 +17,7 @@ BACKGROUND = "#161D28"
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
 METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
+KIBO_AREA_COLOR = "#A578EB"
 
 
 _EDGE_KERNEL = np.ones((3, 3), np.uint8)
@@ -347,6 +348,10 @@ def clipped_route(points, screen, width, height):
     if coords:
         runs.append((tuple(coords), "last"))
     return runs
+
+
+def kibo_area_label(entry):
+    return f"特殊奇波 {entry['number']:02d}"
 
 
 def screen_point(x, y, center, zoom, width, height):

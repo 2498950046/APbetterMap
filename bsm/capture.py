@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
+import json
 import logging
 import math
 import os
@@ -316,6 +317,38 @@ def window_client(hwnd):
         return origin.x, origin.y, rect.right, rect.bottom
 
 
+def manual_minimap_key(hwnd, size, preference):
+    dpi = (bind(user, "GetDpiForWindow", w.UINT, w.HWND)(hwnd)
+           if hasattr(user, "GetDpiForWindow") else 0)
+    kind = c.create_unicode_buffer(256)
+    window_class(hwnd, kind, len(kind))
+    selected = preference if getattr(preference, "hwnd", None) == hwnd else {}
+    title = selected.get("title", "") if browser_window(kind.value) else ""
+    return json.dumps((kind.value, selected.get("exe_stem", "").casefold(), title, *size, dpi),
+                      ensure_ascii=False)
+
+
+def minimap_preview(hwnd):
+    """Capture the upper-left part of a foreground game's client area."""
+    import mss
+    from mss.exception import ScreenShotError
+
+    client = window_client(hwnd)
+    if client is None or foreground() != hwnd:
+        return None
+    left, top, width, height = client
+    w_preview, h_preview = min(width, max(480, width * 3 // 5)), min(height, max(360, height * 3 // 5))
+    box = dict(left=left, top=top, width=w_preview, height=h_preview)
+    try:
+        with mss.mss() as screen:
+            frame = np.asarray(screen.grab(box))[:, :, :3].copy()
+    except ScreenShotError:
+        return None
+    if window_client(hwnd) != client or foreground() != hwnd or CaptureHealth.dark(frame):
+        return None
+    return frame, (width, height)
+
+
 def capture_roi(left, top, width, height, circle):
     if circle is None:
         return scaled_roi(left, top, width, height), (0, 0, 0, 0)
@@ -357,7 +390,10 @@ class Capture:
         self.check_cache = False
         self.logged_calibration = None
         self._window_snapshot = (None, None, None)
-        self.calibration = load()["calibration"]
+        settings = load()
+        self.calibration = settings["calibration"]
+        self.manual_minimaps = settings.get("manual_minimaps", {})
+        self.manual_key = None
 
     def close(self):
         if self.screen is not None:
@@ -371,13 +407,17 @@ class Capture:
             return False
         width, height = self.client_key[1:3]
         size = f"{width}x{height}"
+        with config._SAVE_LOCK:
+            settings = config.read_settings(strict=True)
+            stored = settings.get("calibration")
+            manual = settings.get("manual_minimaps")
+            if isinstance(manual, dict):
+                manual.pop(self.manual_key, None)
+            if not self.cloud and isinstance(stored, dict):
+                stored.pop(size, None)
+            config._write(settings)
+        self.manual_minimaps.pop(self.manual_key, None)
         if not self.cloud:
-            with config._SAVE_LOCK:
-                settings = config.read_settings(strict=True)
-                stored = settings.get("calibration")
-                if isinstance(stored, dict) and size in stored:
-                    del stored[size]
-                    config._write(settings)
             self.calibration.pop(size, None)
         self.viewport = None
         self.circle = None
@@ -386,6 +426,20 @@ class Capture:
         self.recovery_index = 0
         self.last_good = now
         self.next_calibration = now
+        return True
+
+    def set_manual_minimap(self, hwnd, size, circle, now):
+        client = window_client(hwnd)
+        if (not self.client_key or self.client_key[:3] != (hwnd, *size)
+                or client is None or client[2:] != size):
+            return False
+        self.manual_key = manual_minimap_key(hwnd, size, self.preferred_window)
+        config.save_manual_minimap(self.manual_key, circle)
+        self.manual_minimaps[self.manual_key] = list(circle)
+        self.circle = None  # Apply the selected circle even if it is close to the automatic result.
+        self._use_circle(f"{size[0]}x{size[1]}", circle, "manual")
+        self.check_cache = False
+        self.last_good = now
         return True
 
     def window_dpi(self):
@@ -407,7 +461,7 @@ class Capture:
             self.last_good = now
         if state == "已定位":
             self.recovery_index = 0
-            if self.circle is not None and not self.cloud:
+            if self.circle is not None and not self.cloud and self.circle_source != "manual":
                 width, height = self.client_key[1:3]
                 self._save_calibration(f"{width}x{height}")
 
@@ -527,6 +581,33 @@ class Capture:
         except ScreenShotError:
             return None
 
+    def grab_scene(self):
+        """Capture the foreground game while excluding the minimap and the assistant overlay."""
+        hwnd, client, minimap = self.window_snapshot
+        if not hwnd or not client or not self.foreground_now():
+            return None
+        left, top, width, height = client
+        from mss.exception import ScreenShotError
+        try:
+            frame = self._grab(dict(left=left, top=top, width=width, height=height))
+        except ScreenShotError:
+            return None
+        if not self.foreground_now() or window_client(hwnd) != client:
+            return None
+        if minimap is None:
+            fallback = scaled_roi(left, top, width, height)
+            if fallback:
+                minimap = tuple(fallback[key] for key in ("left", "top", "width", "height"))
+        for rectangle in (minimap, self.overlay_rect):
+            if rectangle is None:
+                continue
+            x, y, w, h = rectangle
+            x1, y1 = max(0, x-left), max(0, y-top)
+            x2, y2 = min(width, x+w-left), min(height, y+h-top)
+            if x2 > x1 and y2 > y1:
+                frame[y1:y2, x1:x2] = 0
+        return frame
+
     def grab(self, now, calibrating=lambda: None, *, defer_recovery=False):
         from mss.exception import ScreenShotError
         if now < self.retry_screen_at:
@@ -596,7 +677,15 @@ class Capture:
             self.circle_source = "default"
             self.recovery_index = 0
             self.next_calibration = now
-            if (isinstance(cached, list) and len(cached) == 3
+            self.manual_key = (manual_minimap_key(self.hwnd, (width, height), preference)
+                               if self.manual_minimaps else None)
+            manual = self.manual_minimaps.get(self.manual_key)
+            if (isinstance(manual, list) and len(manual) == 3
+                    and all(type(value) in (int, float) and math.isfinite(value) for value in manual)):
+                x, y, r = manual
+                if r >= 12 and r <= x <= width-r and r <= y <= height-r:
+                    self._use_circle(size, tuple(manual), "manual")
+            if (self.circle is None and isinstance(cached, list) and len(cached) == 3
                     and all(type(value) in (int, float) and math.isfinite(value) for value in cached)):
                 x, y, r = cached
                 if plausible(x, y, r, height) and r <= x < width-r and r <= y < height-r:
@@ -606,7 +695,7 @@ class Capture:
                     if not self.check_cache:
                         self._use_circle(size, self.circle, "cache")
         cloud_frame = None
-        if (cloud and self.circle is not None and self.is_foreground
+        if (cloud and self.circle is not None and self.circle_source != "manual" and self.is_foreground
                 and now >= getattr(self, "next_viewport_check", 0)
                 and not self.occluded(*client)):
             self.next_viewport_check = now + 2
@@ -628,7 +717,7 @@ class Capture:
             calibrate = not defer_recovery or self.recovery_index > 0 or now >= recovery_due + 4
         else:
             calibrate = self.circle is None or self.check_cache
-        if now >= self.next_calibration and calibrate and self.is_foreground:
+        if now >= self.next_calibration and calibrate and self.is_foreground and self.circle_source != "manual":
             self.next_calibration = now + (5 if recover else 3)
             calibrating()
             if cloud_frame is None:

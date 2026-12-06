@@ -24,7 +24,7 @@ from .hotkey import DEFAULT_DONE_KEY, DEFAULT_OVERLAY_KEY, parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
 EXPORT_KIND = "APbetterMap-progress"
-PROGRESS_KEYS = ("done", "markers", "drawings")
+PROGRESS_KEYS = ("done", "markers", "drawings", "special_kibo_areas")
 
 
 def beijing_now():
@@ -68,6 +68,7 @@ def clamp_main_opacity(value):
 def defaults():
     return {"done": {}, "hidden": {}, "markers": {}, "filters": {}, "auto_done": True,
             "special_kibo": True, "special_kibo_sound": True, "show_spawn_range": False,
+            "special_kibo_areas": {}, "special_kibo_next_number": 1,
             **dict.fromkeys(REGION_LAYER_KEYS, True),
             "collapsed": False, "hide_done": False, "theme": "dark", "game_icons": True,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
@@ -107,6 +108,29 @@ def _clean_markers(raw):
             else:
                 logging.warning("忽略区域 %s 的无效标记", region)
         result[region] = kept
+    return result
+
+
+def _clean_kibo_areas(raw):
+    result = {}
+    seen_ids, seen_numbers = set(), set()
+    if not isinstance(raw, dict):
+        return result
+    for region, entries in raw.items():
+        if region not in REGIONS or not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ident, number, x, y, radius = (entry.get(k) for k in ("id", "number", "x", "y", "radius"))
+            if (not isinstance(ident, str) or not 1 <= len(ident) <= 64 or ident in seen_ids
+                    or type(number) is not int or not 1 <= number <= 10**12 or number in seen_numbers
+                    or not all(_number(v) for v in (x, y, radius))
+                    or not (0 <= x <= SIZE and 0 <= y <= SIZE and 5 <= radius <= 200)):
+                continue
+            seen_ids.add(ident)
+            seen_numbers.add(number)
+            result.setdefault(region, []).append(dict(id=ident, number=number, x=x, y=y, radius=radius))
     return result
 
 
@@ -515,6 +539,11 @@ def sanitize(raw):
     data["hidden"] = _clean_done(raw.get("hidden"))
     data["main_opacity"] = clamp_main_opacity(raw.get("main_opacity"))
     data["markers"] = _clean_markers(raw.get("markers"))
+    areas = data["special_kibo_areas"] = _clean_kibo_areas(raw.get("special_kibo_areas"))
+    highest = max((entry["number"] for entries in areas.values() for entry in entries), default=0)
+    next_number = raw.get("special_kibo_next_number")
+    data["special_kibo_next_number"] = max(highest + 1, next_number
+                                           if type(next_number) is int and 1 <= next_number <= 10**12 else 1)
     filters = raw.get("filters")
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
@@ -785,6 +814,13 @@ class UserStore:
         self.save()
         return entry
 
+    def add_kibo_area(self, region, x, y, radius):
+        number = self.data["special_kibo_next_number"]
+        self.data["special_kibo_next_number"] = number + 1
+        entry = dict(id=uuid.uuid4().hex, number=number, x=x, y=y, radius=radius)
+        self.data["special_kibo_areas"].setdefault(region, []).append(entry)
+        return entry
+
     # —— 进度导出 / 导入 ——
     def export_to(self, path):
         path = Path(path)
@@ -796,6 +832,8 @@ class UserStore:
                    "done": self.data["done"], "markers": self.data["markers"],
                    "auto_done": self.data["auto_done"],
                    "drawings": self.data["drawings"],
+                   "special_kibo_areas": self.data["special_kibo_areas"],
+                   "special_kibo_next_number": self.data["special_kibo_next_number"],
                    "explore_day": self.data["explore_day"], "explored": self.snapshot_explored(),
                    "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]}}
         _write_json(path, payload)
@@ -864,7 +902,8 @@ class UserStore:
         new_done = new_markers = 0
         self.import_routes_full = False
         if adopt_settings:
-            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep", "explore_day", "explored"}:
+            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep", "explore_day", "explored",
+                                          "special_kibo_next_number"}:
                 if key in ("hidden", "main_opacity", "special_kibo", "special_kibo_sound") and key not in raw:
                     continue
                 if key == "overlay":
@@ -895,6 +934,22 @@ class UserStore:
                     break
                 current.append(stroke)
                 existing.add(stroke["id"])
+        areas = self.data["special_kibo_areas"]
+        ids = {entry["id"] for entries in areas.values() for entry in entries}
+        numbers = {entry["number"] for entries in areas.values() for entry in entries}
+        next_number = max(self.data["special_kibo_next_number"], incoming["special_kibo_next_number"])
+        for region, entries in incoming["special_kibo_areas"].items():
+            for entry in entries:
+                if entry["id"] in ids:
+                    continue
+                number = entry["number"]
+                if number in numbers:
+                    number = next_number
+                    next_number += 1
+                areas.setdefault(region, []).append(dict(entry, number=number))
+                ids.add(entry["id"])
+                numbers.add(number)
+        self.data["special_kibo_next_number"] = next_number
         sweep = self.data["sweep"]
         if adopt_settings:
             for key in ("enabled", "visible", "mount_radius", "foot_radius"):

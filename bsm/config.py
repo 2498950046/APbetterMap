@@ -54,6 +54,8 @@ def sanitize_settings(raw):
             settings[key] = DEFAULTS[key]
     if not isinstance(settings.get("calibration"), dict):
         settings["calibration"] = {}
+    if not isinstance(settings.get("manual_minimaps"), dict):
+        settings["manual_minimaps"] = {}
     return settings
 
 
@@ -75,9 +77,9 @@ def _read_existing(retries=4, sleep=time.sleep):
 
 def save(settings):
     with _SAVE_LOCK:
-        stored = sanitize_settings(_read_existing())["calibration"]
-        calibration = {**settings.get("calibration", {}), **stored}
-        _write({**settings, "calibration": calibration})
+        stored = sanitize_settings(_read_existing())
+        calibration = {**settings.get("calibration", {}), **stored["calibration"]}
+        _write({**settings, "calibration": calibration, "manual_minimaps": stored["manual_minimaps"]})
 
 
 def save_calibration(size, circle):
@@ -86,6 +88,16 @@ def save_calibration(size, circle):
         if not isinstance(settings.get("calibration"), dict):
             settings["calibration"] = {}
         settings["calibration"][size] = list(circle)
+        _write(settings)
+
+
+def save_manual_minimap(key, circle):
+    with _SAVE_LOCK:
+        settings = _read_existing()
+        selections = settings.get("manual_minimaps")
+        if not isinstance(selections, dict):
+            selections = settings["manual_minimaps"] = {}
+        selections[key] = list(circle)
         _write(settings)
 
 

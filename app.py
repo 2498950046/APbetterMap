@@ -124,6 +124,7 @@ class LiveWorker:
         self.failed = Event()
         self.failed_thread = None
         self.calibration_reset = Event()
+        self.manual_minimap_selection = SimpleQueue()
         self.resume_sampling = SimpleQueue()
         self.thread = None
         self.diagnostic_snapshot = None
@@ -403,9 +404,11 @@ class LiveWorker:
         sweep = SweepSampler(capture, self.events)
         sweep.reset_request = self.mount_reset
         kibo_monitor = special_kibo.SpecialKiboMonitor()
+        kibo_sighting = special_kibo.Sighting()
         kibo_template = None
         kibo_scaled = {}
-        next_kibo_sample = 0
+        next_kibo_sample = next_kibo_scene = 0
+        kibo_scene_failed = False
         kibo_enabled = None
         capture_health = capture_api.CaptureHealth()
         while not self.stop.is_set():
@@ -463,6 +466,26 @@ class LiveWorker:
                     epoch += 1
                     last_frame = None
                 self.events.put(("tracking_notice", message))
+            try:
+                selection = self.manual_minimap_selection.get_nowait()
+            except Empty:
+                pass
+            else:
+                try:
+                    applied = capture.set_manual_minimap(*selection, start)
+                except OSError:
+                    applied = False
+                    logging.exception("保存小地图框选失败")
+                    message = "小地图框选保存失败，请重试"
+                else:
+                    message = ("已保存小地图框选，正在定位" if applied
+                               else "游戏窗口已变化，请重新框选小地图")
+                if applied:
+                    tracker = Tracker(matcher, effective)
+                    epoch += 1
+                    last_frame = None
+                    last_frame_at = None
+                self.events.put(("tracking_notice", message))
             calibrating = False
 
             def show_calibration():
@@ -499,7 +522,8 @@ class LiveWorker:
                 last_frame = None
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
                 kibo_monitor.reset()
-                next_kibo_sample = 0
+                kibo_sighting.reset()
+                next_kibo_sample = next_kibo_scene = 0
                 kibo_sample = None
             if snapshot != previous_window:
                 previous_window = snapshot
@@ -511,13 +535,17 @@ class LiveWorker:
                 kibo_template = None
                 kibo_scaled.clear()
                 kibo_monitor.reset()
-                next_kibo_sample = 0
+                kibo_sighting.reset()
+                kibo_scene_failed = False
+                next_kibo_sample = next_kibo_scene = 0
                 kibo_sample = None
             was_visible = tracker.visible
             was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
             if not tracker.visible:
                 kibo_monitor.interrupt()
+                kibo_sighting.interrupt("minimap")
+            kibo_alert = False
             if (kibo_enabled and not self.special_kibo_failed and tracker.visible
                     and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
                 next_kibo_sample = start + special_kibo.DETECT_INTERVAL
@@ -525,14 +553,28 @@ class LiveWorker:
                     if kibo_template is None:
                         kibo_template = special_kibo.load_template()
                     hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
-                    alerted = kibo_monitor.update(hit, start)
-                    kibo_sample = start, bool(hit), round(float(score), 3), alerted
-                    if alerted:
-                        logging.info("特殊奇波提醒 分数 %.2f", score)
-                        self.events.put(("special_kibo", start))
+                    kibo_sighting.observe("minimap", hit, start)
+                    kibo_alert = kibo_monitor.update(hit, start)
+                    kibo_sample = start, bool(hit), round(float(score), 3), kibo_alert
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
+            if not foreground:
+                kibo_sighting.interrupt("scene")
+            elif (kibo_enabled and not kibo_scene_failed and not self.special_kibo_failed
+                    and snapshot[1] is not None and start >= next_kibo_scene):
+                next_kibo_scene = start + special_kibo.SCENE_INTERVAL
+                try:
+                    scene = capture.grab_scene()
+                    if scene is not None:
+                        if kibo_template is None:
+                            kibo_template = special_kibo.load_template()
+                        hit, _ = special_kibo.detect_scene(scene, kibo_template)
+                        if kibo_sighting.observe("scene", hit, start):
+                            kibo_alert = True
+                except Exception:
+                    kibo_scene_failed = True
+                    logging.exception("主画面特殊奇波识别出错")
             if (tracker.visible != was_visible or tracker.matchable != was_matchable
                     or (pending and fix and not tracker.provisional)):
                 epoch += 1
@@ -626,6 +668,13 @@ class LiveWorker:
             if "刷奇波识别" not in self.sampling_paused:
                 self.sample_optional("刷奇波识别", sweep.sample, start, snapshot,
                                      fix if located else None, generation, recording)
+            if (located and foreground and not tracker.provisional and not kibo_sighting.mapped
+                    and kibo_sighting.recently_confirmed(start)):
+                self.events.put(("special_kibo_area", (generation, fix, start, kibo_sighting.alerted)))
+                kibo_sighting.mapped = kibo_sighting.alerted = True
+            elif kibo_alert and not kibo_sighting.alerted:
+                self.events.put(("special_kibo", start))
+                kibo_sighting.alerted = True
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation,
                                  auto_options if foreground else (False, auto_options[1]))
@@ -1013,6 +1062,7 @@ def run_window():
     from bsm.ui import MapWindow
     settings = load()
     settings.pop("calibration", None)
+    settings.pop("manual_minimaps", None)
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()
     done_hotkey = GlobalHotkey(binding_id=2)

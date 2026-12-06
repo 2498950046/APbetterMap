@@ -15,9 +15,10 @@ import webbrowser
 from PIL import Image, ImageTk
 
 from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
-from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
-                      game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
-                      show_window, suppress_startup_activation)
+from .calibrate import refine_selected_minimap
+from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, find_game, foreground,
+                      game_window_choices, is_window, minimap_preview, mouse_down, preferred_game_window,
+                      set_foreground, show_window, suppress_startup_activation, web_browser)
 from .config import save
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
@@ -26,12 +27,13 @@ from . import migrate
 from .overlay import OverlayWindow, WARNING, short_tracker_status
 from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
-from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
+from .render import (GAME_PIN_STYLE, KIBO_AREA_COLOR, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
                      clear_region_render_cache,
-                     clipped_route, pin, player_marker, preset_route_layer, scale_pill, screen_point, viewport_image)
+                     clipped_route, kibo_area_label, pin, player_marker, preset_route_layer, scale_pill,
+                     screen_point, viewport_image)
 from .explore import SCAN_METERS_STEP
 from .sweep import (SPAWN_RANGE_METERS, SweepTracker, catch_image_path, delete_catch_image,
-                    save_catch_image, spawn_layer)
+                    radius_px, save_catch_image, spawn_layer)
 from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACITY_STEP,
                     MAX_POINTS, MAX_STROKES, REGION_LAYER_KEYS, ROUTE_EXTENSION, ROUTE_LIMIT_NOTICE, UserStore,
                     clamp_main_opacity, clamp_sweep_radius, merge_route_strokes, overlay_defaults,
@@ -119,6 +121,7 @@ class MapWindow:
         self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
         self.game_missing_since = None
         self.game_window_card = None
+        self.minimap_picker_pending = False
         self.sweep = SweepTracker.from_data(self.store.data["sweep"], store=self.store)
         self.catch_root = self.store.path.parent.parent
         self.catch_viewer = None
@@ -140,12 +143,15 @@ class MapWindow:
         self.auto_done_buttons = []
         self.special_kibo_buttons = {}
         self.special_kibo_until = 0
+        self.dismissed_kibo_areas = []
+        self.kibo_area_items = {}
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.presets = self.shown_presets
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay.coverage = self.explore_view
         self.overlay.spawn = self.spawn_view
         self.overlay.catches = self.visible_catches
+        self.overlay.kibo_areas = self.kibo_areas
         self.overlay.region_layers = self.region_layers
         self.overlay.pin_style = self.pin_style
         self.overlay_snapshot = (None, None, None)
@@ -257,8 +263,9 @@ class MapWindow:
             tk.Frame(group, width=1, bg=C.BORDER).pack(side="left", fill="y",
                                                        padx=(0, px(4)), before=group.winfo_children()[0])
         self.chip = StatusChip(top)
+        minimap_button = Pill(top, self.choose_minimap, "框选小地图", compact=True)
         fixed = (self.sidebar_button, self.region_picker, self.follow_button, actions, overlay_actions,
-                 appearance, self.chip)
+                 appearance, minimap_button, self.chip)
         toolbar_layout = None
 
         def arrange_toolbar(event):
@@ -394,6 +401,9 @@ class MapWindow:
         self.menu = tk.Menu(c, tearoff=False, bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED,
                             activeforeground=C.TEXT, relief="flat", borderwidth=1)
         self.menu.add_command(label="在此添加标记", command=self.add_here)
+        self.kibo_area_menu = tk.Menu(c, tearoff=False, bg=C.FIELD, fg=C.TEXT,
+                                      activebackground=C.SELECTED, activeforeground=C.TEXT)
+        self.kibo_area_menu.add_command()
         c.bind("<Configure>", self.resize_canvas)
         self.show_startup_announcement()
         c.bind("<MouseWheel>", self.wheel)
@@ -2174,6 +2184,7 @@ class MapWindow:
         if getattr(self, "game_window_card", None) is not None:
             self.draw_game_window_choices()
         self.menu.configure(bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED, activeforeground=C.TEXT)
+        self.kibo_area_menu.configure(bg=C.FIELD, fg=C.TEXT, activebackground=C.SELECTED, activeforeground=C.TEXT)
         try:
             dark_title(ancestor(self.root.winfo_id(), 2), C.name == "dark")
         except Exception:  # noqa: BLE001 — 标题栏改色失败不影响使用
@@ -2307,6 +2318,18 @@ class MapWindow:
         if self.draw_mode:  # 画线模式：右键拖动 = 平移地图
             self.pan_origin = (event.x, event.y, *self.center, self.view_zoom())
             return
+        for item in reversed(self.canvas.find_overlapping(event.x, event.y, event.x, event.y)):
+            entry = self.kibo_area_items.get(item)
+            if entry is not None:
+                region = self.region
+                menu = self.kibo_area_menu
+                menu.entryconfigure(0, label=f"删除特殊奇波区域 {entry['number']:02d}",
+                                    command=lambda: self.delete_kibo_area(region, entry))
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    menu.grab_release()
+                return
         point = self.hit(event)
         if point:
             self.select_point(point)
@@ -2849,6 +2872,66 @@ class MapWindow:
             except (ImportError, RuntimeError):
                 logging.debug("无法播放特殊奇波提醒声音", exc_info=True)
 
+    def kibo_areas(self, region):
+        return self.store.data["special_kibo_areas"].get(region, ())
+
+    @staticmethod
+    def in_kibo_area(fix, entry, radius=0):
+        distance = math.hypot(fix.x - entry["x"], fix.y - entry["y"])
+        return distance <= radius_px(fix.region, entry["radius"] + radius)
+
+    def update_kibo_exclusions(self, fix):
+        self.dismissed_kibo_areas[:] = [(region, entry) for region, entry in self.dismissed_kibo_areas
+                                        if region == fix.region and self.in_kibo_area(fix, entry)]
+
+    def record_kibo_area(self, generation, fix, sampled, alerted):
+        if (generation != self.generation or not self.store.data["special_kibo"]
+                or fix.region not in METERS_PER_PIXEL):
+            return
+        self.update_kibo_exclusions(fix)
+        radius = self.sweep.mount_radius if self.effective_mounted() else self.sweep.foot_radius
+        if self.dismissed_kibo_areas or any(
+                self.in_kibo_area(fix, entry, radius) for entry in self.kibo_areas(fix.region)):
+            return
+        entry = self.store.add_kibo_area(fix.region, fix.x, fix.y, radius)
+        logging.info("%s已标记：%s，半径 %.0f 米", kibo_area_label(entry), fix.region, radius)
+        self.kibo_areas_changed()
+        if not alerted:
+            self.show_special_kibo(sampled)
+
+    def delete_kibo_area(self, region, entry):
+        entries = self.kibo_areas(region)
+        if entry in entries:
+            entries.remove(entry)
+            self.dismissed_kibo_areas.append((region, entry))
+            self.kibo_areas_changed()
+
+    def kibo_areas_changed(self):
+        self.dirty_layers = True
+        self.overlay_revision += 1
+        self.schedule_save()
+        self.request_draw()
+
+    def draw_kibo_areas(self, screen, width, height, zoom):
+        canvas = self.canvas
+        canvas.delete("kibo-area")
+        self.kibo_area_items.clear()
+        for entry in self.kibo_areas(self.region):
+            x, y = screen(entry["x"], entry["y"])
+            radius = radius_px(self.region, entry["radius"]) * zoom
+            if x + radius < 0 or x - radius > width or y + radius < 0 or y - radius > height:
+                continue
+            circle = canvas.create_oval(x-radius, y-radius, x+radius, y+radius,
+                                        outline=KIBO_AREA_COLOR, width=2, dash=(5, 3), tags="kibo-area")
+            canvas.tag_raise(circle, self.map_item)
+            badge = canvas.create_text(x, y, text=kibo_area_label(entry), fill="#FFFFFF",
+                                       font=("Microsoft YaHei UI", 9, "bold"), tags="kibo-area")
+            x1, y1, x2, y2 = canvas.bbox(badge)
+            plate = canvas.create_rectangle(x1-3, y1-2, x2+3, y2+2, fill="#422D67",
+                                            outline=KIBO_AREA_COLOR, tags="kibo-area")
+            canvas.tag_lower(plate, badge)
+            self.kibo_area_items.update({badge: entry, plate: entry})
+
     def publish_auto_done_options(self):
         overlay = self.overlay
         occludes = overlay.shown and (not overlay.settings["exclude_capture"] or overlay.affinity_error)
@@ -2875,8 +2958,9 @@ class MapWindow:
                 self.apply_hotkey_combo(self.hotkey_capture, self.overlay.settings["done_hotkey"])
             else:
                 self.mark_nearby_done(now)
-        self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
-                            self.visible_pins, self.overlay_revision)
+        if not self.minimap_picker_pending:
+            self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
+                                self.visible_pins, self.overlay_revision)
         self.publish_auto_done_options()
         if self.startup_hotkey_pending:
             self.startup_hotkey_pending = False
@@ -3366,6 +3450,104 @@ class MapWindow:
     def reset_minimap_calibration(self):
         self.worker.calibration_reset.set()
 
+    def choose_minimap(self):
+        hwnd = self.overlay_snapshot[0] or find_game(self.worker.game_window)
+        if not hwnd:
+            self.choose_game_window()
+            return
+        self.minimap_picker_pending = True
+        self.overlay.hide()
+        self.root.iconify()
+        set_foreground(hwnd)
+        deadline = perf_counter() + 3
+        self.root.after(350, lambda: self.preview_minimap(hwnd, deadline))
+
+    def preview_minimap(self, hwnd, deadline):
+        if foreground() != hwnd and perf_counter() < deadline:
+            self.root.after(100, lambda: self.preview_minimap(hwnd, deadline))
+            return
+        preview = minimap_preview(hwnd)
+        self.minimap_picker_pending = False
+        self.root.deiconify()
+        if preview is None:
+            self.tracking_notice("未取得游戏画面，请露出游戏小地图后重试")
+            return
+        frame, client_size = preview
+        dialog = tk.Toplevel(self.root)
+        dialog.title("框选小地图")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="拖动鼠标，让选框的四边贴住小地图外圆，再点「保存」。").pack(anchor="w")
+        h, w = frame.shape[:2]
+        scale = min(1, (dialog.winfo_screenwidth() - 80) / w,
+                    (dialog.winfo_screenheight() - 180) / h)
+        width, height = round(w * scale), round(h * scale)
+        preview_image = Image.fromarray(frame[:, :, ::-1])
+        if (width, height) != (w, h):
+            preview_image = preview_image.resize((width, height), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(preview_image, master=dialog)
+        canvas = tk.Canvas(panel, width=width, height=height, highlightthickness=0, cursor="crosshair")
+        canvas.pack(pady=(8, 6))
+        canvas.create_image(0, 0, anchor="nw", image=photo)
+        canvas.preview_image = photo
+        rect = canvas.create_rectangle(0, 0, 0, 0, outline="#ffd257", width=2, state="hidden")
+        origin = None
+        selection = None
+        error = tk.StringVar(master=dialog)
+        ttk.Label(panel, textvariable=error).pack(anchor="w")
+
+        def begin(event):
+            nonlocal origin, selection
+            origin = event.x, event.y
+            selection = None
+            error.set("")
+            canvas.itemconfigure(rect, state="normal")
+            update(event)
+
+        def update(event):
+            nonlocal selection
+            if origin is not None:
+                x1, x2 = sorted((origin[0], min(width, max(0, event.x))))
+                y1, y2 = sorted((origin[1], min(height, max(0, event.y))))
+                canvas.coords(rect, x1, y1, x2, y2)
+                selection = (round(x1*w/width), round(y1*h/height),
+                             round(x2*w/width), round(y2*h/height))
+
+        def finish(event):
+            nonlocal origin
+            update(event)
+            origin = None
+
+        def save_selection():
+            circle = refine_selected_minimap(frame, selection) if selection is not None else None
+            if circle is None:
+                error.set("未识别到圆边，请贴住小地图外圆重新框选。")
+                return
+            self.worker.manual_minimap_selection.put((hwnd, client_size, circle))
+            dialog.destroy()
+            set_foreground(hwnd)
+
+        def reset_selection():
+            self.reset_minimap_calibration()
+            dialog.destroy()
+            set_foreground(hwnd)
+
+        canvas.bind("<ButtonPress-1>", begin)
+        canvas.bind("<B1-Motion>", update)
+        canvas.bind("<ButtonRelease-1>", finish)
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(6, 0))
+        Pill(buttons, reset_selection, "恢复自动校准").pack(side="left")
+        Pill(buttons, save_selection, "保存", kind="primary").pack(side="right")
+        Pill(buttons, dialog.destroy, "取消").pack(side="right", padx=6)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.bind("<Return>", lambda _: save_selection())
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
+
     def update_game_window_buttons(self, state, now):
         if state == "已定位":
             self.close_game_window_card()
@@ -3701,6 +3883,8 @@ class MapWindow:
                     self.tracking_notice(payload)
                 elif event == "special_kibo":
                     self.show_special_kibo(payload)
+                elif event == "special_kibo_area":
+                    self.record_kibo_area(*payload)
                 elif event == "region_unavailable":
                     generation, region = payload
                     if generation == self.generation and self.choice == region:
@@ -3756,6 +3940,8 @@ class MapWindow:
                     if old_position != new_position or self.heading != heading:
                         self.request_draw()
                     if fix:
+                        if state == "已定位" and self.dismissed_kibo_areas:
+                            self.update_kibo_exclusions(fix)
                         previous = self.fix
                         self.set_region(fix.region)
                         if previous is None and self.follow:
@@ -3897,6 +4083,7 @@ class MapWindow:
                 x, y = screen(entry["x"], entry["y"])
                 c.create_polygon(x, y-7, x+7, y, x, y+7, x-7, y,
                                  fill=C.ACCENT, outline=C.CANVAS, tags="catch-marker")
+            self.draw_kibo_areas(screen, width, height, zoom)
             self.marker_view = view
             self.dirty_layers = False
             scale_key = self.region, zoom, C.name

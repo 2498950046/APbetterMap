@@ -13,8 +13,8 @@ from PIL import Image, ImageDraw, ImageTk
 from . import capture
 from .hotkey import hotkey_hint
 from .mapdata import REGIONS
-from .render import (LEGACY_PIN_STYLE, PresetOverlayViewport, SpawnViewport, pin,
-                     player_marker, screen_point, viewport_image)
+from .render import (KIBO_AREA_COLOR, LEGACY_PIN_STYLE, METERS_PER_PIXEL, PresetOverlayViewport, SpawnViewport,
+                     kibo_area_label, pin, player_marker, screen_point, ui_font, viewport_image)
 from .theme import C
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
@@ -116,6 +116,7 @@ class OverlayWindow:
         self.spawn = lambda region: (None, None)
         self.spawn_cache = SpawnViewport()
         self.catches = lambda region: ()
+        self.kibo_areas = lambda region: ()
         self.region_layers = lambda: (False, False, False)
         self.pin_style = lambda: LEGACY_PIN_STYLE
         self.tracker_status = "等待地图"
@@ -465,6 +466,15 @@ class OverlayWindow:
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)
                     icon = pin(p.category, p.id in done, style)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
+                if region in METERS_PER_PIXEL:
+                    for entry in self.kibo_areas(region):
+                        x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
+                        r = entry["radius"] / METERS_PER_PIXEL[region] * zoom
+                        if x + r < 0 or x - r > width or y + r < 0 or y - r > height:
+                            continue
+                        painter.ellipse((x-r, y-r, x+r, y+r), outline=KIBO_AREA_COLOR, width=2)
+                        painter.text((x, y-10), kibo_area_label(entry), anchor="ms", font=ui_font(12),
+                                     fill="#FFFFFF", stroke_width=2, stroke_fill="#422D67")
             self.crop_key = crop_key
         image = self.base.copy()
         if center is not None:
