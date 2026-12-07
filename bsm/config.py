@@ -58,18 +58,19 @@ def sanitize_settings(raw):
     return settings
 
 
-SIZE_KEY = re.compile(r"\d{2,5}x\d{2,5}")
+SIZE_KEY = re.compile(r"(?:cloud:)?\d{2,5}x\d{2,5}")
 
 
 def clean_manual_minimap(raw):
-    """玩家手动框选的小地图：{"宽x高": [中心x, 中心y, 半径]}（客户区像素）。"""
+    """玩家手动框选的小地图：{"宽x高" 或 "cloud:宽x高": [中心x, 中心y, 半径]}（客户区像素）。
+    cloud: 前缀是云游戏 / 手动选择的其他窗口，和同分辨率的电脑客户端分开保存。"""
     if not isinstance(raw, dict):
         return {}
     result = {}
     for size, circle in raw.items():
         if (isinstance(size, str) and SIZE_KEY.fullmatch(size) and isinstance(circle, list) and len(circle) == 3
                 and all(type(v) in (int, float) and math.isfinite(v) for v in circle)):
-            width, height = map(int, size.split("x"))
+            width, height = map(int, size.rsplit(":", 1)[-1].split("x"))
             x, y, r = circle
             if 8 <= r <= height / 2 and r <= x <= width - r and r <= y <= height - r:
                 result[size] = [float(x), float(y), float(r)]
@@ -121,7 +122,7 @@ def save_manual_minimap(size, circle):
             manual[size] = [float(v) for v in circle]
         settings["manual_minimap"] = clean_manual_minimap(manual)
         calibration = settings.get("calibration")
-        if isinstance(calibration, dict):
+        if isinstance(calibration, dict) and ":" not in size:
             calibration.pop(size, None)  # 自动校准缓存作废：取消手动后重新自动找
         _write(settings)
         return settings["manual_minimap"]

@@ -144,9 +144,6 @@ class LiveWorker:
         if capture.client_key is None or not capture.foreground_now():
             return
         self.minimap_shot.clear()
-        if getattr(capture, "cloud", False):
-            self.events.put(("tracking_notice", "云游戏窗口暂不支持手动选择小地图"))
-            return
         frame = capture.grab_client()
         size = capture.client_size()
         if frame is None or size is None:

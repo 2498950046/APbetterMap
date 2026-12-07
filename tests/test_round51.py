@@ -124,6 +124,8 @@ class ManualMinimapConfigTests(unittest.TestCase):
         good = {"2560x1440": [200, 170, 120], "1920x1080": [5, 5, 100], "bad": [1, 2, 3],
                 "1280x720": [100, 100, float("nan")]}
         self.assertEqual(config.clean_manual_minimap(good), {"2560x1440": [200.0, 170.0, 120.0]})
+        cloud = {"cloud:1600x900": [120, 110, 70], "web:1600x900": [120, 110, 70], "cloud:800x600": [10, 10, 70]}
+        self.assertEqual(config.clean_manual_minimap(cloud), {"cloud:1600x900": [120.0, 110.0, 70.0]})
         self.assertEqual(config.sanitize_settings({})["manual_minimap"], {})
 
     def test_save_and_ui_save_keeps_disk_value(self):
@@ -163,6 +165,56 @@ class ManualMinimapCaptureTests(unittest.TestCase):
             save.assert_called_once_with("2560x1440", None)
             source.grab(50)
             calibrate.assert_called()
+
+
+class ManualMinimapAnyWindowTests(unittest.TestCase):
+    def capture(self, manual, cloud):
+        source = Capture.__new__(Capture)
+        source.manual = manual
+        source.client_key = (17, 1600, 900, None, 96, cloud, None)
+        source.cloud = cloud
+        return source
+
+    def test_cloud_key_and_exact_match(self):
+        source = self.capture({"cloud:1600x900": [120, 110, 70], "1600x900": [1, 1, 1]}, True)
+        self.assertEqual(source.client_size(), "cloud:1600x900")
+        self.assertEqual(source.manual_circle("cloud:1600x900"), ((120, 110, 70), "cloud:1600x900"))
+        self.assertEqual(self.capture({}, False).client_size(), "1600x900")
+
+    def test_same_aspect_scales_but_other_kind_or_aspect_does_not(self):
+        source = self.capture({"cloud:1920x1080": [240, 216, 120], "1600x900": [5, 5, 5]}, True)
+        circle, used = source.manual_circle("cloud:1600x900")
+        self.assertEqual(used, "cloud:1920x1080")
+        for got, expected in zip(circle, (200, 180, 100)):
+            self.assertAlmostEqual(got, expected)
+        self.assertEqual(source.manual_circle("cloud:1280x1024"), (None, None))
+        self.assertEqual(self.capture({"cloud:1600x900": [9, 9, 9]}, False).manual_circle("1600x900"),
+                         (None, None))
+
+    def test_cloud_window_uses_manual_circle_without_calibration(self):
+        from bsm import capture
+        preference = capture.GameWindowPreference({"exe_stem": "chrome", "class": "Chrome_WidgetWin_1",
+                                                   "title": "云游戏"})
+        with (patch("mss.mss"), patch.object(capture, "find_game", return_value=17),
+              patch.object(capture, "window_client", return_value=(0, 0, 1600, 900)),
+              patch.object(capture, "foreground", return_value=17, create=True),
+              patch.object(capture, "window_from_point", create=True),
+              patch.object(capture, "ancestor", return_value=17, create=True),
+              patch.object(capture, "game_viewport", return_value=None),
+              patch.object(capture, "load", return_value={"calibration": {},
+                                                          "manual_minimap": {"cloud:1600x900": [120, 110, 70]}}),
+              patch.object(Capture, "_calibrate") as calibrate,
+              patch.object(Capture, "_grab", return_value=np.zeros((10, 10, 3)))):
+            source = Capture()
+            source.preferred_window = preference
+            preference.hwnd = 17
+            for now in range(0, 30, 3):
+                frame, state = source.grab(now)
+                source.report(state or "搜索中", now)
+            calibrate.assert_not_called()
+            self.assertTrue(source.cloud)
+            self.assertEqual((source.circle, source.circle_source), ((120, 110, 70), "manual"))
+            self.assertNotEqual(state, "小地图不可见")
 
 
 class DesktopTests(unittest.TestCase):
@@ -259,6 +311,9 @@ class DesktopTests(unittest.TestCase):
         self.assertAlmostEqual(circle[2], r, delta=.1)
         self.assertIsNone(window.minimap_picker)
         self.assertFalse(window.minimap_shot_waiting)
+        window.show_minimap_picker("cloud:1600x900", np.zeros((900, 1600, 3), np.uint8))
+        self.assertIsNotNone(window.minimap_picker)
+        window.close_minimap_picker()
 
 
     def test_tour_steps_skip_and_reopen(self):

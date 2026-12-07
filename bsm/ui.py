@@ -2379,7 +2379,8 @@ class MapWindow:
                               "可随时点击底部「保存诊断」并附上文件，发送前请检查个人信息。\n\n", "group_hint")
         for heading, lines in (
                 ("更新内容", (
-                    "新增新手提示：第一次打开时逐步介绍各个功能在哪里，可随时跳过，之后在公告里重新打开。",
+                    "手动选择小地图支持云游戏和任何手动选择的窗口，按窗口大小保存，最大化 / 还原后自动换算。",
+                    "（1.8.0）新增新手提示：第一次打开时逐步介绍各个功能在哪里，可随时跳过，之后在公告里重新打开。",
                     "可以手动选择小地图位置：顶栏「⌨」→「手动选择小地图」，在游戏截图上框住小地图，按分辨率保存。",
                     "「路线」页可以把画好的路线保存并起名，保存的路线和预设路线显示在同一个列表里，可显示、载入编辑、分享、导出。",
                     "特殊奇波提醒可以换成自己的提示音（WAV）。",
@@ -2390,7 +2391,7 @@ class MapWindow:
                     "抓捕结算文字、宝箱自动标记和特殊奇波提醒在特效或遮挡下仍可能漏检。")),
                 ("待实机验证", (
                     "带鱼屏与悬浮窗相邻时的校准，以及传送、抓捕结算和退出小游戏后的恢复时间。",
-                    "手动选择小地图在各种分辨率和界面缩放下的效果；飞行坐骑和云玩渠道的步行 / 骑乘切换。"))):
+                    "手动选择小地图在各种分辨率、界面缩放和云游戏窗口下的效果；飞行坐骑和云玩渠道的步行 / 骑乘切换。"))):
             message.insert("end", heading + "\n", "heading")
             message.insert("end", "".join(f"• {line}\n" for line in lines) + "\n")
         message.delete("end-3c", "end-1c")  # 去掉最后一节后多余的空行
@@ -3074,7 +3075,7 @@ class MapWindow:
             self.add_auto_done_button(card, C.CARD_ELEVATED).pack(anchor="w", pady=(6, 0))
             tk.Frame(card, height=1, bg=C.BORDER).pack(fill="x", pady=(px(10), px(6)))
             text(card, "小地图位置").pack(anchor="w")
-            text(card, "自动找不到或找错小地图时，可以在游戏截图上手动框选（按当前分辨率保存）",
+            text(card, "自动找不到或找错小地图时，可以在游戏截图上手动框选（按窗口大小保存；云游戏和手动选择的窗口也能用）",
                  muted=True).pack(anchor="w")
             line = tk.Frame(card, bg=C.CARD_ELEVATED)
             line.pack(fill="x", pady=(4, 0))
@@ -3920,7 +3921,8 @@ class MapWindow:
     def show_minimap_picker(self, size, frame):
         from .theme import C as palette
         self.close_minimap_picker()
-        width, height = map(int, size.split("x"))
+        cloud, _, plain = size.rpartition(":")
+        width, height = map(int, plain.split("x"))
         card = self.minimap_picker = self.floating_card()
         self.floating_header(card, "手动选择小地图", self.close_minimap_picker)
         hint = tk.Label(card, bg=C.CARD_ELEVATED, fg=C.MUTED, font=widgets.FONT, justify="left",
@@ -4036,7 +4038,8 @@ class MapWindow:
              background=C.CARD_ELEVATED).pack(side="left", padx=px(4))
         Pill(footer, restore_auto, "恢复自动识别", compact=True,
              background=C.CARD_ELEVATED).pack(side="left")
-        tk.Label(footer, text=f"分辨率 {size}，只对这个分辨率生效", bg=C.CARD_ELEVATED, fg=C.MUTED,
+        tk.Label(footer, text=(f"窗口 {plain}，按这个窗口大小保存" if cloud
+                               else f"分辨率 {plain}，只对这个分辨率生效"), bg=C.CARD_ELEVATED, fg=C.MUTED,
                  font=widgets.FONT).pack(side="right")
         card.picker_state = state
         card.picker_view = view

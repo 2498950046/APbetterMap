@@ -373,8 +373,9 @@ class Capture:
             return False
         width, height = self.client_key[1:3]
         size = f"{width}x{height}"
-        if not self.cloud and size in getattr(self, "manual", {}):
-            self.manual = config.save_manual_minimap(size, None)
+        for key in {self.client_size(), getattr(self, "manual_used", None)} & set(getattr(self, "manual", {})):
+            self.manual = config.save_manual_minimap(key, None)
+        self.manual_used = None
         if not self.cloud:
             with config._SAVE_LOCK:
                 settings = config.read_settings(strict=True)
@@ -393,12 +394,33 @@ class Capture:
         return True
 
     def client_size(self):
-        return None if self.client_key is None else f"{self.client_key[1]}x{self.client_key[2]}"
+        """手动小地图位置的保存键：电脑客户端 "宽x高"，云游戏 / 其他窗口 "cloud:宽x高"。"""
+        if self.client_key is None:
+            return None
+        size = f"{self.client_key[1]}x{self.client_key[2]}"
+        return f"cloud:{size}" if getattr(self, "cloud", False) else size
+
+    def manual_circle(self, key):
+        """当前窗口的手动小地图位置。没有完全相同的尺寸时，用同类窗口、同宽高比的记录按高度等比缩放
+        （例如浏览器窗口最大化 / 还原），返回 (圆, 来源键)。"""
+        manual = getattr(self, "manual", {})
+        if key in manual:
+            return tuple(manual[key]), key
+        prefix, _, size = key.rpartition(":")
+        width, height = map(int, size.split("x"))
+        for other in reversed(list(manual)):
+            other_prefix, _, other_size = other.rpartition(":")
+            ow, oh = map(int, other_size.split("x"))
+            if other_prefix == prefix and abs(ow / oh - width / height) < .01:
+                k = height / oh
+                return tuple(v * k for v in manual[other]), other
+        return None, None
 
     def set_manual(self, size, circle, now):
         """玩家手动指定（circle=None 时取消）当前分辨率的小地图位置。"""
         self.manual = config.save_manual_minimap(size, circle)
         self.calibration.pop(size, None)
+        self.manual_used = None
         if circle is not None and size not in self.manual:
             raise ValueError("小地图位置超出游戏画面")
         if self.client_size() == size:
@@ -643,12 +665,12 @@ class Capture:
                 self.circle = None
                 self.circle_source = "default"
                 self.next_calibration = self.last_good = now
-        manual = None if cloud else getattr(self, "manual", {}).get(size)
+        manual, self.manual_used = self.manual_circle(self.client_size())
         if manual is not None:
             # 玩家手动框选过小地图：直接用，不再自动校准或换位置。
-            if self.circle != tuple(manual) or self.circle_source != "manual":
-                self.circle, self.circle_source, self.check_cache = tuple(manual), "manual", False
-                logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", size, *manual)
+            if self.circle != manual or self.circle_source != "manual":
+                self.circle, self.circle_source, self.check_cache = manual, "manual", False
+                logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", self.client_size(), *manual)
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
         if manual is not None:
