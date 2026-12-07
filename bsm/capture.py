@@ -357,7 +357,9 @@ class Capture:
         self.check_cache = False
         self.logged_calibration = None
         self._window_snapshot = (None, None, None)
-        self.calibration = load()["calibration"]
+        settings = load()
+        self.calibration = settings["calibration"]
+        self.manual = settings.get("manual_minimap", {})
 
     def close(self):
         if self.screen is not None:
@@ -371,6 +373,8 @@ class Capture:
             return False
         width, height = self.client_key[1:3]
         size = f"{width}x{height}"
+        if not self.cloud and size in getattr(self, "manual", {}):
+            self.manual = config.save_manual_minimap(size, None)
         if not self.cloud:
             with config._SAVE_LOCK:
                 settings = config.read_settings(strict=True)
@@ -387,6 +391,23 @@ class Capture:
         self.last_good = now
         self.next_calibration = now
         return True
+
+    def client_size(self):
+        return None if self.client_key is None else f"{self.client_key[1]}x{self.client_key[2]}"
+
+    def set_manual(self, size, circle, now):
+        """玩家手动指定（circle=None 时取消）当前分辨率的小地图位置。"""
+        self.manual = config.save_manual_minimap(size, circle)
+        self.calibration.pop(size, None)
+        if circle is not None and size not in self.manual:
+            raise ValueError("小地图位置超出游戏画面")
+        if self.client_size() == size:
+            self.circle = None
+            self.circle_source = "default"
+            self.check_cache = False
+            self.recovery_index = 0
+            self.last_good = now
+            self.next_calibration = now
 
     def window_dpi(self):
         if self.hwnd and sys.platform == "win32" and hasattr(user, "GetDpiForWindow"):
@@ -407,7 +428,7 @@ class Capture:
             self.last_good = now
         if state == "已定位":
             self.recovery_index = 0
-            if self.circle is not None and not self.cloud:
+            if self.circle is not None and not self.cloud and self.circle_source != "manual":
                 width, height = self.client_key[1:3]
                 self._save_calibration(f"{width}x{height}")
 
@@ -622,9 +643,17 @@ class Capture:
                 self.circle = None
                 self.circle_source = "default"
                 self.next_calibration = self.last_good = now
+        manual = None if cloud else getattr(self, "manual", {}).get(size)
+        if manual is not None:
+            # 玩家手动框选过小地图：直接用，不再自动校准或换位置。
+            if self.circle != tuple(manual) or self.circle_source != "manual":
+                self.circle, self.circle_source, self.check_cache = tuple(manual), "manual", False
+                logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", size, *manual)
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
-        if recover:
+        if manual is not None:
+            calibrate = False
+        elif recover:
             calibrate = not defer_recovery or self.recovery_index > 0 or now >= recovery_due + 4
         else:
             calibrate = self.circle is None or self.check_cache

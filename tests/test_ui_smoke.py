@@ -27,6 +27,13 @@ POINT = Point("smoke", "测试传送点", "传送", 3386, 5590)
 FIX = Fix(REGION, POINT.x, POINT.y, 1.7, .8, .2)
 
 
+def onboarded(path):
+    """界面测试默认已看过新手提示，避免启动时自动弹出；新手提示有专门的测试。"""
+    store = UserStore(path)
+    store.data["onboarding_done"] = True
+    return store
+
+
 class FakeWorker(LiveWorker):
     def start_asset_download(self):
         self.asset_started = True
@@ -112,7 +119,8 @@ class UISmokeTests(unittest.TestCase):
         self.assertGreater(message.yview()[0], 0)
         self.assertTrue(scroll.bind("<MouseWheel>"))
         self.assertTrue(message.bind("<MouseWheel>"))
-        checkbox, close = actions.winfo_children()
+        checkbox, close, tour = actions.winfo_children()
+        self.assertEqual(tour.label, "新手提示")
         checkbox.invoke()
         close.command()
         self.assertFalse(card.winfo_exists())
@@ -129,7 +137,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertIs(self.win.announcement_card, reopened)
         actions = next(row for row in reopened.winfo_children()
                        if any(isinstance(widget, ui.ttk.Checkbutton) for widget in row.winfo_children()))
-        actions.winfo_children()[-1].command()
+        actions.winfo_children()[1].command()  # 「知道了」
         self.assertEqual(self.win.store.data["dismissed_announcement_version"], ui.VERSION)
         with patch.object(ui, "VERSION", "99.0.0"):
             self.win.show_startup_announcement()
@@ -141,8 +149,7 @@ class UISmokeTests(unittest.TestCase):
         install = self.temp / "installs" / "current"
         install.mkdir(parents=True)
         stack.enter_context(patch.object(config, "PATH", install / "config.json"))
-        stack.enter_context(patch.object(ui, "UserStore",
-                                         lambda: UserStore(install / "data" / "user.json")))
+        stack.enter_context(patch.object(ui, "UserStore", lambda: onboarded(install / "data" / "user.json")))
         stack.enter_context(patch.object(ui, "Thread", ImmediateThread))
         stack.enter_context(patch.object(ui, "dark_title"))
         stack.enter_context(patch.object(ui, "ancestor"))

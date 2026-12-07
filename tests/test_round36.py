@@ -109,8 +109,8 @@ class Round36Tests(unittest.TestCase):
             window.tracking_notice.assert_called_once_with(SPECIAL_KIBO_MESSAGE)
             window.overlay.show_toast.assert_called_once_with(
                 SPECIAL_KIBO_MESSAGE, 10 + SPECIAL_KIBO_NOTICE_SECONDS)
-            sound.MessageBeep.assert_called_once_with(sound.MB_OK)
+            window.play_alert_sound.assert_called_once_with()
             window.store.data["special_kibo_sound"] = False
             MapWindow.show_special_kibo(window, 10)
             self.assertEqual(window.tracking_notice.call_count, 2)
-            self.assertEqual(sound.MessageBeep.call_count, 1)
+            self.assertEqual(window.play_alert_sound.call_count, 1)
