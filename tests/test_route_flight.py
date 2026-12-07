@@ -140,7 +140,7 @@ class RouteFlightTests(unittest.TestCase):
         self.start(finished_at + 1)
         self.assertEqual(self.flight.status[-1], 1)
 
-    def test_pause_resume_abort_and_lost_fix_release_forward(self):
+    def test_pause_resume_and_abort_release_forward(self):
         self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
         self.start()
         self.sample(1.2)
@@ -153,14 +153,7 @@ class RouteFlightTests(unittest.TestCase):
         self.sample(2.2)
         self.flight.tick(2.2)
         self.assertTrue(self.game.held)
-        self.flight.sample(2.3, CLIENT, 1, None)
-        self.flight.tick(2.3)
-        self.assertFalse(self.game.held)
-        self.assertEqual(self.flight.status[0], "paused")
-        self.start(3)
-        self.sample(3.2)
-        self.flight.tick(3.2)
-        with patch("bsm.route_flight.perf_counter", return_value=3.25):
+        with patch("bsm.route_flight.perf_counter", return_value=2.25):
             self.flight.abort()
         self.assertFalse(self.game.held)
         self.assertEqual(self.flight.status[0], "aborted")
@@ -215,17 +208,71 @@ class RouteFlightTests(unittest.TestCase):
         self.assertIn("转向过多", self.flight.status[1])
         self.assertEqual(self.game.moves, [True, False])
 
-    def test_forward_is_released_without_new_position_samples(self):
-        self.flight.arm("xysg", [{"points": [(0, 0), (50, 0)]}], 1)
+    def test_recovers_when_samples_stall_or_a_fix_disappears_without_search_status(self):
+        for stalled in (True, False):
+            with self.subTest(stalled=stalled):
+                self.setUp()
+                self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
+                self.start()
+                self.sample(1.2)
+                self.flight.tick(1.2)
+                self.assertTrue(self.game.held)
+                if not stalled:
+                    self.flight.sample(1.6, CLIENT, 1, None)
+                self.flight.tick(1.6)
+                self.assertEqual(self.game.held, stalled)
+                self.flight.tick(1.8)
+                self.assertFalse(self.game.held)
+                self.assertEqual(self.flight.status[0], "reacquiring")
+                self.assertIn("更新滞后" if stalled else "暂不可用", self.flight.status[1])
+                self.flight.tick(2.1)
+                self.assertEqual(self.flight.status[0], "reacquiring")
+                for at in (2.2, 2.4, 2.6):
+                    self.sample(at)
+                    self.flight.tick(at)
+                self.assertEqual(self.flight.status[0], "running")
+                self.assertEqual(self.game.moves, [True, False, True])
+
+    def test_losing_game_focus_while_reacquiring_requires_manual_resume(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
         self.start()
         self.sample(1.2)
         self.flight.tick(1.2)
-        self.assertTrue(self.game.held)
-        self.flight.tick(1.6)
-        self.assertTrue(self.game.held)
         self.flight.tick(1.8)
-        self.assertFalse(self.game.held)
+        self.assertEqual(self.flight.status[0], "reacquiring")
+        self.game.window = None
+        self.flight.tick(1.9)
+        self.game.window = CLIENT[0]
+        for at in (2.2, 2.4, 2.6):
+            self.sample(at)
+            self.flight.tick(at)
         self.assertEqual(self.flight.status[0], "paused")
+        self.assertEqual(self.game.moves, [True, False])
+
+    def test_consistent_provisional_fixes_start_and_keep_flight_running(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
+        for index in range(4):
+            self.flight.sample(1 + index * .2, CLIENT, 1,
+                               Fix("xysg", index * 2, 0, 1.68, .45), provisional=True)
+        self.toggle(1.6)
+        self.assertEqual(self.flight.phase, "running")
+        for index in range(4, 9):
+            now = 1 + index * .2
+            self.flight.sample(now, CLIENT, 1, Fix("xysg", index * 2, 0, 1.68, .45),
+                               provisional=index != 5)
+            self.flight.tick(now)
+        self.assertEqual(self.flight.phase, "running")
+        self.assertEqual(self.game.moves, [True])
+
+    def test_provisional_position_jump_cannot_use_previous_consistency(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (150, 0)]}], 1)
+        self.start()
+        self.sample(1.2)
+        self.flight.tick(1.2)
+        self.flight.sample(1.4, CLIENT, 1, Fix("xysg", 120, 0, 1, .45), provisional=True)
+        self.flight.tick(1.4)
+        self.assertEqual(self.flight.phase, "reacquiring")
+        self.assertEqual(self.game.moves, [True, False])
 
     def test_reacquires_after_search_and_steers_using_only_new_positions(self):
         self.flight.input = self.game = SimulatedFlight(latched=True)
@@ -272,18 +319,20 @@ class RouteFlightTests(unittest.TestCase):
                 self.start()
                 self.sample(1.2)
                 self.flight.tick(1.2)
-                for step in range(53):
+                for step in range(153):
                     now = 1.4 + step * .2
                     self.flight.sample(now, CLIENT, 1, None, searching=True)
                     self.flight.tick(now)
                     if manual:
                         self.toggle(now)
                         break
+                    if step == 149:
+                        self.assertEqual(self.flight.status[0], "reacquiring")
                 self.assertEqual(self.flight.status[0], "paused")
-                self.sample(13.0)
-                self.flight.tick(13.0)
-                self.sample(13.2)
-                self.flight.tick(13.2)
+                self.sample(33.0)
+                self.flight.tick(33.0)
+                self.sample(33.2)
+                self.flight.tick(33.2)
                 self.assertEqual(self.flight.status[0], "paused")
                 self.assertEqual(self.game.moves, [True, False])
 

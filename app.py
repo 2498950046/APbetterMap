@@ -661,12 +661,11 @@ class LiveWorker:
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if foreground and isinstance(capture, Capture):
                 foreground = capture.foreground_now()
-            flight_fix = fix if located and not calibrating and not tracker.provisional else None
+            flight_fix = fix if foreground and located and not calibrating else None
             flight_searching = (foreground and not calibrating and frame is not None and tracker.visible
-                                and (state in {"搜索中", "跟踪中(弱)", "未定位"}
-                                     or (located and tracker.provisional)))
-            self.route_flight.sample(start, capture.client_key if foreground else None,
-                                     generation, flight_fix, searching=flight_searching)
+                                and state in {"搜索中", "跟踪中(弱)", "未定位"})
+            self.route_flight.sample(start, capture.client_key, generation, flight_fix,
+                                     searching=flight_searching, provisional=tracker.provisional)
             recording = self.sweep_active.is_set() and foreground
             if not recording or not located or capture.client_key != previous_key:
                 sweep.break_coverage()

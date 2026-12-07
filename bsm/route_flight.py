@@ -10,6 +10,7 @@ from time import perf_counter, sleep
 
 from . import capture
 from .hotkey import GlobalHotkey
+from .locator import MAX_SPEED
 
 
 START_RADIUS = 100.0
@@ -17,7 +18,8 @@ FINISH_RADIUS = 100.0
 JOIN_DISTANCE = 15.0
 MAX_DEVIATION = 45.0
 MAX_SAMPLE_AGE = .55
-REACQUIRE_TIMEOUT = 10.0
+PROVISIONAL_FIX_SAMPLES = 3
+REACQUIRE_TIMEOUT = 30.0
 BRAKE_DURATION = .25
 FLIGHT_DIGITS = "123"
 DIGIT_HOLD = .08
@@ -127,6 +129,8 @@ class RouteFlight:
         self.next_line_key = GlobalHotkey(3, action=self.next_line)
         self.toggle_key = GlobalHotkey(4, action=self.toggle)
         self.samples = None, None
+        self.last_candidate = None
+        self.consistent_fixes = 0
         self.status = ("idle", "", 0, 0, None, None, 0)
         self.phase = "idle"
         self.forward_until = None
@@ -138,9 +142,28 @@ class RouteFlight:
         self.digit_down = None
         self.next_digit_at = None
 
-    def sample(self, at, client, generation, fix, *, searching=False):
+    def sample(self, at, client, generation, fix, *, searching=False, provisional=False):
         # One writer (the capture thread), immutable snapshot for the control thread.
+        previous = self.last_candidate
+        self.last_candidate = (at, client, generation, fix) if fix is not None and client is not None else None
+        if self.last_candidate is None:
+            self.consistent_fixes = 0
+        else:
+            self.consistent_fixes = 1 + self.consistent_fixes if self.continues_track(previous) else 1
+        if provisional and self.consistent_fixes < PROVISIONAL_FIX_SAMPLES:
+            fix = None
         self.samples = (at, client, generation, fix, searching), self.samples[0]
+
+    def continues_track(self, previous):
+        if previous is None:
+            return False
+        at, client, generation, fix = self.last_candidate
+        last_at, last_client, last_generation, last_fix = previous
+        elapsed = at - last_at
+        return (client == last_client and generation == last_generation and fix.region == last_fix.region
+                and 0 < elapsed <= MAX_SAMPLE_AGE
+                and abs(fix.scale - last_fix.scale) <= .08 * last_fix.scale
+                and math.hypot(fix.x - last_fix.x, fix.y - last_fix.y) <= 10 + MAX_SPEED * elapsed)
 
     def arm(self, region, strokes, meters_per_pixel):
         if self.phase in ACTIVE:
@@ -427,12 +450,9 @@ class RouteFlight:
     def tick(self, now):
         if self.digit_down is not None and now >= self.digit_down[1]:
             self.release_digit(now)
-        if (self.forward_until is not None and now >= self.forward_until
-                and now >= self.retry_release_at):
-            if self.phase == "running":
-                self.pause("小地图定位中断", now)
-            else:
-                self.release_forward(now)
+        expired = self.forward_until is not None and now >= self.forward_until
+        if expired and self.phase != "running" and now >= self.retry_release_at:
+            self.release_forward(now)
         self.update_brake(now)
         if self.phase not in CONTROLLING:
             return
@@ -441,12 +461,12 @@ class RouteFlight:
             return
         current, previous = self.samples
         if not current:
-            self.pause("小地图定位中断", now)
+            self.begin_reacquire(now, "定位采样暂不可用")
             return
         at, client, generation, fix, searching = current
-        if now - at > MAX_SAMPLE_AGE:
-            self.pause("小地图定位中断", now)
-        elif client != self.client or generation != self.generation or (fix and fix.region != self.region):
+        if ((client is not None and client != self.client)
+                or (generation is not None and generation != self.generation)
+                or (fix and fix.region != self.region)):
             self.pause("地图或游戏窗口已变化", now)
         elif manual := self.input.manual_control(
                 self.forward_until is not None or now - self.released_at < KEY_UP_SETTLE,
@@ -454,16 +474,11 @@ class RouteFlight:
             self.pause("检测到手动操作", now, allow_finish=manual == "brake" and self.phase == "running")
         elif self.phase == "reacquiring" and now - self.reacquire_at >= REACQUIRE_TIMEOUT:
             self.pause("小地图重定位超时", now)
-        elif not fix:
-            if not searching:
-                self.pause("小地图定位中断", now)
-            elif self.phase == "running":
-                self.stop_motion(now)
-                if self.forward_until is None:
-                    self.reacquire_at = now
-                    self.set_phase("reacquiring", "正在重新定位，定位稳定后自动继续")
-                else:
-                    self.pause("释放前进键失败", now)
+        elif expired or now - at > MAX_SAMPLE_AGE:
+            self.begin_reacquire(now, "定位更新滞后")
+        elif not fix or not client:
+            reason = "小地图搜索中" if searching else "小地图定位暂不可用"
+            self.begin_reacquire(now, reason)
         elif self.phase == "reacquiring":
             self.recover(now, at, fix, previous)
         elif at > self.last_sample:
@@ -476,6 +491,16 @@ class RouteFlight:
             self.follow(now, at, position, before)
         if self.phase == "running" and self.forward_until is not None:
             self.switch_digit(now)
+
+    def begin_reacquire(self, now, reason):
+        if self.phase != "running":
+            return
+        self.stop_motion(now)
+        if self.forward_until is not None:
+            self.pause("释放前进键失败", now)
+            return
+        self.reacquire_at = now
+        self.set_phase("reacquiring", f"{reason}，停飞等待定位恢复")
 
     def recover(self, now, at, fix, previous):
         if previous is None or self.brake_until is not None:
