@@ -141,6 +141,15 @@ class RouteFlight:
         self.brake_requested = False
         self.digit_down = None
         self.next_digit_at = None
+        self.scene_obstacle = None
+
+    def scene_context(self):
+        with self.lock:
+            if (self.phase == "running" and self.forward_until is not None
+                    and self.last_observed_yaw is not None):
+                settled_at = max(self.flight_started_at, self.last_command + TURN_SETTLE + TURN_FEEDBACK_DELAY)
+                return self.client, self.generation, settled_at
+        return None
 
     def sample(self, at, client, generation, fix, *, searching=False, provisional=False):
         # One writer (the capture thread), immutable snapshot for the control thread.
@@ -409,6 +418,7 @@ class RouteFlight:
         return nearest
 
     def reset_motion(self, now, at, point):
+        self.flight_started_at = now
         self.position = point
         self.last_sample = at
         self.positions = deque()
@@ -589,8 +599,21 @@ class RouteFlight:
         if math.dist(self.motion_origin, position) >= MIN_TRAVEL_DISTANCE:
             self.motion_origin, self.motion_at = position, at
         elif now - self.motion_at >= NO_MOVEMENT_TIMEOUT:
-            self.pause("持续前进后仍未检测到位移", now)
+            logging.info("沿路线飞行 疑似卡住，地图坐标 (%.1f, %.1f)",
+                         position[0] / self.scale, position[1] / self.scale)
+            self.pause("疑似卡住，请手动绕开或调整高度", now)
             return
+
+        obstacle = self.scene_obstacle
+        if obstacle is not None:
+            (client, generation, settled_at), observed_at, rate = obstacle
+            if (client == self.client and generation == self.generation
+                    and settled_at == max(self.flight_started_at, self.last_command + TURN_SETTLE + TURN_FEEDBACK_DELAY)
+                    and 0 <= now - observed_at <= MAX_SAMPLE_AGE and now - self.motion_at <= MAX_SAMPLE_AGE):
+                logging.info("沿路线飞行 前方画面扩张 %.2f/s，地图坐标 (%.1f, %.1f)",
+                             rate, position[0] / self.scale, position[1] / self.scale)
+                self.pause("疑似接近障碍，请手动绕开或调整高度", now)
+                return
 
         self.positions.append((at, position))
         while len(self.positions) > 2 and at - self.positions[1][0] >= HEADING_WINDOW:

@@ -208,6 +208,41 @@ class RouteFlightTests(unittest.TestCase):
         self.assertIn("转向过多", self.flight.status[1])
         self.assertEqual(self.game.moves, [True, False])
 
+    def test_brakes_for_visual_obstacle_and_rejoins_after_manual_detour(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (200, 0)]}], 1)
+        self.game.yaw = 90
+        self.start()
+        for step in range(1, 5):
+            self.game.advance(.2)
+            self.sample(1 + step * .2)
+            self.flight.tick(1 + step * .2)
+        context = self.flight.scene_context()
+        self.assertIsNotNone(context)
+        self.flight.scene_obstacle = (context, 1.8, 1.2)
+        self.game.advance(.2)
+        self.sample(2)
+        self.flight.tick(2)
+        self.assertEqual(self.flight.status[:3],
+                         ("paused", "疑似接近障碍，请手动绕开或调整高度，按 - 继续", 0))
+        self.assertFalse(self.game.held)
+        self.assertEqual(self.game.brakes, [True])
+        self.game.position = (34, 12)
+        self.start(2.6)
+        self.run_leg(2.6)
+        self.assertEqual(self.flight.status[0], "complete", self.flight.status)
+
+    def test_current_positions_with_no_movement_report_possible_stall(self):
+        self.flight.arm("xysg", [{"points": [(0, 0), (90, 0)]}], 1)
+        self.start()
+        for step in range(1, 17):
+            now = 1 + step * .2
+            self.sample(now)
+            self.flight.tick(now)
+        self.assertEqual(self.flight.status[0], "paused")
+        self.assertIn("疑似卡住", self.flight.status[1])
+        self.assertEqual(self.flight.status[2], 0)
+        self.assertFalse(self.game.held)
+
     def test_recovers_when_samples_stall_or_a_fix_disappears_without_search_status(self):
         for stalled in (True, False):
             with self.subTest(stalled=stalled):

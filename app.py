@@ -21,6 +21,7 @@ from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
+from bsm.flight_vision import FlightVision, SCENE_INTERVAL as FLIGHT_SCENE_INTERVAL
 from bsm.route_flight import ACTIVE as FLIGHT_ACTIVE, RouteFlight
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
@@ -134,7 +135,7 @@ class LiveWorker:
         self.region = region
         self.tracking_selection = 0, region
         self.tracking_maps = None
-        self.sampling_errors = {"自动标记": deque(), "刷奇波识别": deque()}
+        self.sampling_errors = {feature: deque() for feature in ("自动标记", "刷奇波识别", "飞行障碍识别")}
         self.sampling_logged = set()
         self.sampling_paused = set()
         self.map_error = None
@@ -413,6 +414,9 @@ class LiveWorker:
         next_kibo_sample = next_kibo_scene = 0
         kibo_scene_failed = False
         kibo_enabled = None
+        flight_vision = FlightVision()
+        flight_scene_context = None
+        next_flight_scene = 0
         capture_health = capture_api.CaptureHealth()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
@@ -549,6 +553,7 @@ class LiveWorker:
                 kibo_monitor.interrupt()
                 kibo_sighting.interrupt("minimap")
             kibo_alert = False
+            scene = None
             if (kibo_enabled and not self.special_kibo_failed and tracker.visible
                     and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
                 next_kibo_sample = start + special_kibo.DETECT_INTERVAL
@@ -666,6 +671,16 @@ class LiveWorker:
                                 and state in {"搜索中", "跟踪中(弱)", "未定位"})
             self.route_flight.sample(start, capture.client_key, generation, flight_fix,
                                      searching=flight_searching, provisional=tracker.provisional)
+            context = self.route_flight.scene_context() if flight_fix is not None else None
+            if context != flight_scene_context:
+                flight_scene_context = context
+                flight_vision.reset()
+                self.route_flight.scene_obstacle = None
+            if (context is not None and context[:2] == (capture.client_key, generation)
+                    and start >= max(next_flight_scene, context[2])):
+                next_flight_scene = start + FLIGHT_SCENE_INTERVAL
+                self.sample_optional("飞行障碍识别", self.sample_flight_scene,
+                                     capture, flight_vision, context, start, scene)
             recording = self.sweep_active.is_set() and foreground
             if not recording or not located or capture.client_key != previous_key:
                 sweep.break_coverage()
@@ -729,6 +744,16 @@ class LiveWorker:
             elif self.route_flight.phase in FLIGHT_ACTIVE:
                 period = min(period, .20)
             self.stop.wait(max(0, period - (perf_counter()-start)))
+
+    def sample_flight_scene(self, capture, vision, context, at, scene):
+        if scene is None:
+            scene = capture.grab_scene()
+        viewport = getattr(capture, "viewport", None)
+        if scene is not None and isinstance(viewport, tuple):
+            x, y, width, height = viewport
+            scene = scene[y:y + height, x:x + width]
+        rate = vision.observe(at, scene)
+        self.route_flight.scene_obstacle = (context, at, rate) if rate is not None else None
 
 
 class SweepSampler:
