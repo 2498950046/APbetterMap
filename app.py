@@ -127,7 +127,8 @@ class LiveWorker:
         self.failed = Event()
         self.failed_thread = None
         self.calibration_reset = Event()
-        self.manual_minimap_selection = SimpleQueue()
+        self.minimap_shot = Event()          # 界面要一张游戏画面截图，用来手动框选小地图
+        self.manual_minimap = SimpleQueue()  # (分辨率, (x, y, r) 或 None)
         self.resume_sampling = SimpleQueue()
         self.thread = None
         self.diagnostic_snapshot = None
@@ -140,6 +141,18 @@ class LiveWorker:
         self.sampling_paused = set()
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
+
+    def take_minimap_shot(self, capture):
+        """游戏在前台时截一张完整客户区，交给界面手动框选小地图。"""
+        if capture.client_key is None or not capture.foreground_now():
+            return
+        self.minimap_shot.clear()
+        frame = capture.grab_client()
+        size = capture.client_size()
+        if frame is None or size is None:
+            self.minimap_shot.set()  # 被悬浮窗挡住或刚切走：下一轮再试
+            return
+        self.events.put(("minimap_shot", (size, frame)))
 
     def drain(self):
         for _ in range(POLL_EVENT_LIMIT):
@@ -473,26 +486,20 @@ class LiveWorker:
                     epoch += 1
                     last_frame = None
                 self.events.put(("tracking_notice", message))
-            try:
-                selection = self.manual_minimap_selection.get_nowait()
-            except Empty:
-                pass
-            else:
+            while not self.manual_minimap.empty():
+                size, circle = self.manual_minimap.get_nowait()
                 try:
-                    applied = capture.set_manual_minimap(*selection, start)
-                except OSError:
-                    applied = False
-                    logging.exception("保存小地图框选失败")
-                    message = "小地图框选保存失败，请重试"
+                    capture.set_manual(size, circle, start)
+                except (OSError, ValueError) as error:
+                    message = f"保存小地图位置失败：{error}"
                 else:
-                    message = ("已保存小地图框选，正在定位" if applied
-                               else "游戏窗口已变化，请重新框选小地图")
-                if applied:
+                    message = "已使用手动选择的小地图位置" if circle else "已恢复自动识别小地图"
                     tracker = Tracker(matcher, effective)
                     epoch += 1
                     last_frame = None
-                    last_frame_at = None
                 self.events.put(("tracking_notice", message))
+            if self.minimap_shot.is_set():
+                self.take_minimap_shot(capture)
             calibrating = False
 
             def show_calibration():
@@ -1099,6 +1106,7 @@ def run_window():
     from bsm.ui import MapWindow
     settings = load()
     settings.pop("calibration", None)
+    settings.pop("manual_minimap", None)
     settings.pop("manual_minimaps", None)
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()

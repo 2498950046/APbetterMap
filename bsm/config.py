@@ -54,9 +54,29 @@ def sanitize_settings(raw):
             settings[key] = DEFAULTS[key]
     if not isinstance(settings.get("calibration"), dict):
         settings["calibration"] = {}
+    settings["manual_minimap"] = clean_manual_minimap(settings.get("manual_minimap"))
     if not isinstance(settings.get("manual_minimaps"), dict):
         settings["manual_minimaps"] = {}
     return settings
+
+
+SIZE_KEY = re.compile(r"(?:cloud:)?\d{2,5}x\d{2,5}")
+
+
+def clean_manual_minimap(raw):
+    """玩家手动框选的小地图：{"宽x高" 或 "cloud:宽x高": [中心x, 中心y, 半径]}（客户区像素）。
+    cloud: 前缀是云游戏 / 手动选择的其他窗口，和同分辨率的电脑客户端分开保存。"""
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for size, circle in raw.items():
+        if (isinstance(size, str) and SIZE_KEY.fullmatch(size) and isinstance(circle, list) and len(circle) == 3
+                and all(type(v) in (int, float) and math.isfinite(v) for v in circle)):
+            width, height = map(int, size.rsplit(":", 1)[-1].split("x"))
+            x, y, r = circle
+            if 8 <= r <= height / 2 and r <= x <= width - r and r <= y <= height - r:
+                result[size] = [float(x), float(y), float(r)]
+    return result
 
 
 def load():
@@ -77,9 +97,12 @@ def _read_existing(retries=4, sleep=time.sleep):
 
 def save(settings):
     with _SAVE_LOCK:
-        stored = sanitize_settings(_read_existing())
-        calibration = {**settings.get("calibration", {}), **stored["calibration"]}
-        _write({**settings, "calibration": calibration, "manual_minimaps": stored["manual_minimaps"]})
+        existing = sanitize_settings(_read_existing())
+        stored = existing["calibration"]
+        calibration = {**settings.get("calibration", {}), **stored}
+        # 手动小地图位置只由抓屏线程写；界面保存设置时一律以磁盘上的为准，删掉的不会被旧内存值写回。
+        _write({**settings, "calibration": calibration, "manual_minimap": existing["manual_minimap"],
+                "manual_minimaps": existing["manual_minimaps"]})
 
 
 def save_calibration(size, circle):
@@ -91,14 +114,24 @@ def save_calibration(size, circle):
         _write(settings)
 
 
-def save_manual_minimap(key, circle):
+def save_manual_minimap(size, circle, *, legacy_key=None):
+    """保存（circle=None 时删除）某个分辨率的手动小地图位置。"""
     with _SAVE_LOCK:
         settings = _read_existing()
-        selections = settings.get("manual_minimaps")
-        if not isinstance(selections, dict):
-            selections = settings["manual_minimaps"] = {}
-        selections[key] = list(circle)
+        manual = clean_manual_minimap(settings.get("manual_minimap"))
+        legacy = settings.get("manual_minimaps")
+        if legacy_key is not None and isinstance(legacy, dict):
+            legacy.pop(legacy_key, None)
+        if circle is None:
+            manual.pop(size, None)
+        else:
+            manual[size] = [float(v) for v in circle]
+        settings["manual_minimap"] = clean_manual_minimap(manual)
+        calibration = settings.get("calibration")
+        if isinstance(calibration, dict) and ":" not in size:
+            calibration.pop(size, None)  # 自动校准缓存作废：取消手动后重新自动找
         _write(settings)
+        return settings["manual_minimap"]
 
 
 def _write(settings):

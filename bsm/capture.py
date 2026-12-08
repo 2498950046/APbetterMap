@@ -328,27 +328,6 @@ def manual_minimap_key(hwnd, size, preference):
                       ensure_ascii=False)
 
 
-def minimap_preview(hwnd):
-    """Capture the upper-left part of a foreground game's client area."""
-    import mss
-    from mss.exception import ScreenShotError
-
-    client = window_client(hwnd)
-    if client is None or foreground() != hwnd:
-        return None
-    left, top, width, height = client
-    w_preview, h_preview = min(width, max(480, width * 3 // 5)), min(height, max(360, height * 3 // 5))
-    box = dict(left=left, top=top, width=w_preview, height=h_preview)
-    try:
-        with mss.mss() as screen:
-            frame = np.asarray(screen.grab(box))[:, :, :3].copy()
-    except ScreenShotError:
-        return None
-    if window_client(hwnd) != client or foreground() != hwnd or CaptureHealth.dark(frame):
-        return None
-    return frame, (width, height)
-
-
 def capture_roi(left, top, width, height, circle):
     if circle is None:
         return scaled_roi(left, top, width, height), (0, 0, 0, 0)
@@ -392,8 +371,8 @@ class Capture:
         self._window_snapshot = (None, None, None)
         settings = load()
         self.calibration = settings["calibration"]
-        self.manual_minimaps = settings.get("manual_minimaps", {})
-        self.manual_key = None
+        self.manual = settings.get("manual_minimap", {})
+        self.legacy_manual = settings.get("manual_minimaps", {})
 
     def close(self):
         if self.screen is not None:
@@ -407,16 +386,17 @@ class Capture:
             return False
         width, height = self.client_key[1:3]
         size = f"{width}x{height}"
-        with config._SAVE_LOCK:
-            settings = config.read_settings(strict=True)
-            stored = settings.get("calibration")
-            manual = settings.get("manual_minimaps")
-            if isinstance(manual, dict):
-                manual.pop(self.manual_key, None)
-            if not self.cloud and isinstance(stored, dict):
-                stored.pop(size, None)
-            config._write(settings)
-        self.manual_minimaps.pop(self.manual_key, None)
+        keys = {self.client_size(), getattr(self, "manual_used", None)} & set(getattr(self, "manual", {}))
+        if not self.cloud:
+            keys.add(size)
+        legacy_key = self.legacy_manual_key()
+        if legacy_key is not None:
+            self.manual = config.save_manual_minimap(self.client_size(), None, legacy_key=legacy_key)
+            self.legacy_manual.pop(legacy_key)
+            keys.discard(self.client_size())
+        for key in keys:
+            self.manual = config.save_manual_minimap(key, None)
+        self.manual_used = None
         if not self.cloud:
             self.calibration.pop(size, None)
         self.viewport = None
@@ -428,19 +408,55 @@ class Capture:
         self.next_calibration = now
         return True
 
-    def set_manual_minimap(self, hwnd, size, circle, now):
-        client = window_client(hwnd)
-        if (not self.client_key or self.client_key[:3] != (hwnd, *size)
-                or client is None or client[2:] != size):
-            return False
-        self.manual_key = manual_minimap_key(hwnd, size, self.preferred_window)
-        config.save_manual_minimap(self.manual_key, circle)
-        self.manual_minimaps[self.manual_key] = list(circle)
-        self.circle = None  # Apply the selected circle even if it is close to the automatic result.
-        self._use_circle(f"{size[0]}x{size[1]}", circle, "manual")
-        self.check_cache = False
-        self.last_good = now
-        return True
+    def client_size(self):
+        """手动小地图位置的保存键：电脑客户端 "宽x高"，云游戏 / 其他窗口 "cloud:宽x高"。"""
+        if self.client_key is None:
+            return None
+        size = f"{self.client_key[1]}x{self.client_key[2]}"
+        return f"cloud:{size}" if getattr(self, "cloud", False) else size
+
+    def manual_circle(self, key):
+        """当前窗口的手动小地图位置。没有完全相同的尺寸时，用同类窗口、同宽高比的记录按高度等比缩放
+        （例如浏览器窗口最大化 / 还原），返回 (圆, 来源键)。"""
+        manual = getattr(self, "manual", {})
+        if key in manual:
+            return tuple(manual[key]), key
+        prefix, _, size = key.rpartition(":")
+        width, height = map(int, size.split("x"))
+        for other in reversed(list(manual)):
+            other_prefix, _, other_size = other.rpartition(":")
+            ow, oh = map(int, other_size.split("x"))
+            if other_prefix == prefix and abs(ow / oh - width / height) < .01:
+                k = height / oh
+                return tuple(v * k for v in manual[other]), other
+        return None, None
+
+    def legacy_manual_key(self):
+        if getattr(self, "legacy_manual", None) and self.client_key:
+            key = manual_minimap_key(self.client_key[0], self.client_key[1:3], self.preferred_window)
+            if key in self.legacy_manual:
+                return key
+        return None
+
+    def set_manual(self, size, circle, now):
+        """玩家手动指定（circle=None 时取消）当前分辨率的小地图位置。"""
+        legacy_key = self.legacy_manual_key() if self.client_size() == size else None
+        if legacy_key is None:
+            self.manual = config.save_manual_minimap(size, circle)
+        else:
+            self.manual = config.save_manual_minimap(size, circle, legacy_key=legacy_key)
+            self.legacy_manual.pop(legacy_key)
+        self.calibration.pop(size, None)
+        self.manual_used = None
+        if circle is not None and size not in self.manual:
+            raise ValueError("小地图位置超出游戏画面")
+        if self.client_size() == size:
+            self.circle = None
+            self.circle_source = "default"
+            self.check_cache = False
+            self.recovery_index = 0
+            self.last_good = now
+            self.next_calibration = now
 
     def window_dpi(self):
         if self.hwnd and sys.platform == "win32" and hasattr(user, "GetDpiForWindow"):
@@ -677,14 +693,6 @@ class Capture:
             self.circle_source = "default"
             self.recovery_index = 0
             self.next_calibration = now
-            self.manual_key = (manual_minimap_key(self.hwnd, (width, height), preference)
-                               if self.manual_minimaps else None)
-            manual = self.manual_minimaps.get(self.manual_key)
-            if (isinstance(manual, list) and len(manual) == 3
-                    and all(type(value) in (int, float) and math.isfinite(value) for value in manual)):
-                x, y, r = manual
-                if r >= 12 and r <= x <= width-r and r <= y <= height-r:
-                    self._use_circle(size, tuple(manual), "manual")
             if (self.circle is None and isinstance(cached, list) and len(cached) == 3
                     and all(type(value) in (int, float) and math.isfinite(value) for value in cached)):
                 x, y, r = cached
@@ -711,9 +719,21 @@ class Capture:
                 self.circle = None
                 self.circle_source = "default"
                 self.next_calibration = self.last_good = now
+        manual, self.manual_used = self.manual_circle(self.client_size())
+        if self.manual_used != self.client_size() and (legacy_key := self.legacy_manual_key()) is not None:
+            legacy = config.clean_manual_minimap({self.client_size(): self.legacy_manual[legacy_key]})
+            if legacy:
+                manual, self.manual_used = tuple(legacy[self.client_size()]), None
+        if manual is not None:
+            # 玩家手动框选过小地图：直接用，不再自动校准或换位置。
+            if self.circle != manual or self.circle_source != "manual":
+                self.circle, self.circle_source, self.check_cache = manual, "manual", False
+                logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", self.client_size(), *manual)
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
-        if recover:
+        if manual is not None:
+            calibrate = False
+        elif recover:
             calibrate = not defer_recovery or self.recovery_index > 0 or now >= recovery_due + 4
         else:
             calibrate = self.circle is None or self.check_cache
